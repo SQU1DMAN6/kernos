@@ -103,7 +103,7 @@ static int path_is_ramfs (
            path[4] == '/';
 }
 
-static char *strip_mount (
+static const char *strip_mount (
     const char *path
 )
 {

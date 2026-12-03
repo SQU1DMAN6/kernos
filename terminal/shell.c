@@ -1,13 +1,19 @@
 #include "../include/shell.h"
+#include "../include/keyboard.h"
 #include "../include/memory.h"
+#include "../include/pci.h"
+#include "../include/pmm.h"
 #include "../include/power.h"
+#include "../include/selftest.h"
 #include "../include/string.h"
 #include "../include/terminal.h"
 #include "../include/vfs.h"
 
-extern char command_history[32][INPUT_BUFFER_SIZE];
+static char command_history[COMMAND_HISTORY_SIZE]
+                           [INPUT_BUFFER_SIZE];
+static uint64_t history_count, history_index;
 
-int parse_arguments (
+static int parse_arguments (
     char *input, char *argv[]
 )
 {
@@ -48,7 +54,7 @@ int parse_arguments (
     return argc;
 }
 
-void join_arguments (
+static void join_arguments (
     char *dest,
     unsigned int max_len,
     char *argv[],
@@ -88,30 +94,81 @@ void join_arguments (
     dest[pos] = 0;
 }
 
-void print_uint (
-    unsigned int value
+static void list_pci (
+    const char *offset
 )
 {
-    char buffer[16];
-    int i = 0;
-
-    if (value == 0)
+    size_t start = 0;
+    if (offset)
     {
-        kprint("0");
-        return;
+        for (; *offset; offset++)
+        {
+            if (*offset < '0' || *offset > '9' ||
+                start > pci_device_count())
+            {
+                kprint("Usage: pci [start index]\n");
+                return;
+            }
+            start = start * 10 + (*offset - '0');
+        }
     }
 
-    while (value > 0)
+    kprint("PCI via ");
+    kprint(pci_access_method());
+    kprint(", functions: ");
+    kprint_uint(pci_discovered_count());
+    kprintln();
+    size_t i = start;
+    for (; i < start + 12 && i < pci_device_count(); i++)
     {
-        buffer[i++] = '0' + (value % 10);
-
-        value /= 10;
+        const pci_device_t *device = pci_device_at(i);
+        kprint_hex(device->segment, 4);
+        term_put_char(':');
+        kprint_hex(device->bus, 2);
+        term_put_char(':');
+        kprint_hex(device->slot, 2);
+        term_put_char('.');
+        kprint_hex(device->function, 1);
+        term_put_char(' ');
+        kprint_hex(device->vendor, 4);
+        term_put_char(':');
+        kprint_hex(device->device, 4);
+        term_put_char(' ');
+        kprint(pci_device_class(device));
+        kprint(" (");
+        kprint_hex(device->class_code, 2);
+        kprint_hex(device->subclass, 2);
+        kprint_hex(device->interface, 2);
+        kprint(")\n");
     }
-
-    while (i > 0)
+    if (i < pci_device_count())
     {
-        term_put_char(buffer[--i]);
+        kprint("More devices: pci ");
+        kprint_uint(i);
+        kprintln();
     }
+    if (pci_discovered_count() > pci_device_count())
+        kprint("PCI inventory is full.\n");
+}
+
+static void print_input_stats (
+    void
+)
+{
+    keyboard_stats_t input = keyboard_stats();
+    kprint("Keyboard bytes processed: ");
+    kprint_uint(input.processed);
+    kprint("\nKeyboard bytes dropped: ");
+    kprint_uint(input.dropped);
+    kprint("\nQueue delay in TSC cycles, mean: ");
+    kprint_uint(input.processed
+                    ? input.total_cycles / input.processed
+                    : 0);
+    kprint(", maximum: ");
+    kprint_uint(input.longest_cycles);
+    kprint("\nGlyphs drawn: ");
+    kprint_uint(terminal_rendered_cells());
+    kprintln();
 }
 
 void execute_command (
@@ -119,17 +176,17 @@ void execute_command (
 )
 {
     input_buffer[input_length] = 0;
+    terminal_submit_input();
 
     if (input_length > 0)
     {
-        strcpy(command_history[history_count % 32],
+        strcpy(command_history[history_count %
+                               COMMAND_HISTORY_SIZE],
                input_buffer);
 
         history_count++;
         history_index = history_count;
     }
-
-    history_count = history_count;
 
     kprintln();
 
@@ -138,10 +195,7 @@ void execute_command (
     int argc = parse_arguments(input_buffer, argv);
 
     if (argc == 0)
-    {
-        shell_prompt();
-        return;
-    }
+        goto next_prompt;
 
     if (strcmp(argv[0], "help"))
     {
@@ -160,7 +214,13 @@ void execute_command (
         kprint("    rm:     Remove file or directory\n");
         kprint("    mv:     Move or rename\n");
         kprint("    cp:     Copy file\n");
-        kprint("    memi:   Memory information\n");
+        kprint("    memi:   Heap and physical memory "
+               "information\n");
+        kprint("    pci:    List PCI functions\n");
+        kprint("    input:  Show keyboard and rendering "
+               "counters\n");
+        kprint("    selftest: Check interrupts, paging and "
+               "allocation\n");
     }
     else if (strcmp(argv[0], "clear"))
     {
@@ -233,7 +293,8 @@ void execute_command (
 
             if (!content)
             {
-                return;
+                kprint("Out of heap memory\n");
+                goto next_prompt;
             }
 
             join_arguments(
@@ -331,31 +392,39 @@ void execute_command (
     {
         if (argc != 2 && argc != 1)
         {
-            kprint("Usage: memi -total|-used|-free\n");
+            kprint(
+                "Usage: memi -total|-used|-free|-frames\n"
+            );
         }
         else if (argc == 1)
         {
             kprint("Total: ");
-            print_uint(heap_total());
+            kprint_uint(heap_total());
             kprint("\nUsed: ");
-            print_uint(heap_used());
+            kprint_uint(heap_used());
             kprint("\nFree: ");
-            print_uint(heap_free());
+            kprint_uint(heap_free());
             kprintln();
         }
         else if (strcmp(argv[1], "-total"))
         {
-            print_uint(heap_total());
+            kprint_uint(heap_total());
             kprintln();
         }
         else if (strcmp(argv[1], "-used"))
         {
-            print_uint(heap_used());
+            kprint_uint(heap_used());
             kprintln();
         }
         else if (strcmp(argv[1], "-free"))
         {
-            print_uint(heap_free());
+            kprint_uint(heap_free());
+            kprintln();
+        }
+        else if (strcmp(argv[1], "-frames"))
+        {
+            kprint("Free physical pages: ");
+            kprint_uint(pmm_available_pages());
             kprintln();
         }
         else
@@ -364,6 +433,23 @@ void execute_command (
             kprint(argv[1]);
             kprintln();
         }
+    }
+    else if (strcmp(argv[0], "pci"))
+    {
+        if (argc <= 2)
+            list_pci(argc == 2 ? argv[1] : 0);
+        else
+            kprint("Usage: pci [start index]\n");
+    }
+    else if (strcmp(argv[0], "input"))
+    {
+        print_input_stats();
+    }
+    else if (strcmp(argv[0], "selftest"))
+    {
+        kprint(kernel_selftest()
+                   ? "Kernel self-test passed\n"
+                   : "Kernel self-test failed\n");
     }
     else if (strcmp(argv[0], "echo"))
     {
@@ -403,29 +489,35 @@ void execute_command (
         kprintln();
     }
 
+next_prompt:
+    input_buffer[0] = 0;
     input_length = 0;
     input_cursor = 0;
-
     shell_prompt();
 }
 
-void load_history_entry (
-    int index
+int shell_history_move (
+    int direction
 )
 {
-    if (index < 0 || index >= (int)history_count)
-        return;
+    uint64_t oldest =
+        history_count > COMMAND_HISTORY_SIZE
+            ? history_count - COMMAND_HISTORY_SIZE
+            : 0;
+    if (direction < 0 && history_index > oldest)
+        history_index--;
+    else if (direction > 0 && history_index < history_count)
+        history_index++;
+    else
+        return 0;
 
-    strcpy(input_buffer, command_history[index % 32]);
-
-    input_length = 0;
-
-    while (input_buffer[input_length])
-    {
-        input_length++;
-    }
-
+    if (history_index == history_count)
+        input_buffer[0] = 0;
+    else
+        strcpy(input_buffer,
+               command_history[history_index %
+                               COMMAND_HISTORY_SIZE]);
+    input_length = strlen(input_buffer);
     input_cursor = input_length;
-
-    redraw_input_line();
+    return 1;
 }

@@ -21,10 +21,7 @@ typedef struct
     framebuffer_channel_t blue;
 } framebuffer_mode_t;
 
-extern framebuffer_mode_t framebuffer;
-
+uint64_t framebuffer_size (const framebuffer_mode_t *mode);
 int framebuffer_init (const framebuffer_mode_t *mode);
-void framebuffer_fill (uint32_t colour);
-void put_pixel (uint32_t x, uint32_t y, uint32_t colour);
 
 #endif

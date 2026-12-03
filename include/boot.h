@@ -1,0 +1,36 @@
+#ifndef BOOT_H
+#define BOOT_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define MULTIBOOT2_MAGIC 0x36D76289
+#define MB_END 0
+#define MB_COMMAND_LINE 1
+#define MB_MODULE 3
+#define MB_MEMORY_MAP 6
+#define MB_FRAMEBUFFER 8
+#define MB_ACPI_OLD 14
+#define MB_ACPI_NEW 15
+
+typedef struct
+{
+    uint32_t type;
+    uint32_t size;
+} mb_tag_t;
+
+typedef struct
+{
+    uintptr_t address;
+    size_t size;
+} boot_info_t;
+
+int boot_info_open (boot_info_t *info, uint32_t address);
+const mb_tag_t *boot_next (const boot_info_t *info,
+                           const mb_tag_t *tag);
+const mb_tag_t *boot_find (const boot_info_t *info,
+                           uint32_t type);
+int boot_has_option (const boot_info_t *info,
+                     const char *option);
+
+#endif

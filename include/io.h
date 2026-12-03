@@ -1,9 +1,62 @@
 #ifndef IO_H
 #define IO_H
 
-extern char read_port (unsigned short port);
-extern void write_port (unsigned short port,
-                        unsigned char data);
-extern void load_idt (unsigned long *idt_ptr);
+#include <stdint.h>
 
-#endif /* IO_H */
+static inline uint8_t read_port (
+    uint16_t port
+)
+{
+    uint8_t value;
+    __asm__ volatile("inb %1, %0"
+                     : "=a"(value)
+                     : "Nd"(port));
+    return value;
+}
+
+static inline void write_port (
+    uint16_t port, uint8_t value
+)
+{
+    __asm__ volatile("outb %0, %1" ::"a"(value),
+                     "Nd"(port));
+}
+
+static inline uint32_t read_port32 (
+    uint16_t port
+)
+{
+    uint32_t value;
+    __asm__ volatile("inl %1, %0"
+                     : "=a"(value)
+                     : "Nd"(port));
+    return value;
+}
+
+static inline void write_port32 (
+    uint16_t port, uint32_t value
+)
+{
+    __asm__ volatile("outl %0, %1" ::"a"(value),
+                     "Nd"(port));
+}
+
+static inline uint64_t interrupts_save (
+    void
+)
+{
+    uint64_t flags;
+    __asm__ volatile("pushfq; popq %0; cli"
+                     : "=r"(flags)::"memory");
+    return flags;
+}
+
+static inline void interrupts_restore (
+    uint64_t flags
+)
+{
+    __asm__ volatile("pushq %0; popfq" ::"r"(flags)
+                     : "cc", "memory");
+}
+
+#endif

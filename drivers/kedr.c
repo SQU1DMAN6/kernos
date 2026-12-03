@@ -1,9 +1,9 @@
 #include "../include/kedr.h"
-#include "../include/framebuffer.h"
+#include "../include/graphics.h"
 
 void kedr_run (
     void
 )
 {
-    framebuffer_fill(0xFF0000);
+    graphics_fill(0xFF0000);
 }

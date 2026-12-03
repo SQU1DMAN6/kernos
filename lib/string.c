@@ -1,4 +1,5 @@
 #include "../include/string.h"
+#include <stdint.h>
 
 int strcmp (
     const char *a, const char *b
@@ -66,4 +67,41 @@ int strncmp (
     }
 
     return 1;
+}
+
+void *memcpy (
+    void *dest, const void *src, size_t count
+)
+{
+    unsigned char *out = dest;
+    const unsigned char *in = src;
+    for (size_t i = 0; i < count; i++)
+        out[i] = in[i];
+    return dest;
+}
+
+void *memmove (
+    void *dest, const void *src, size_t count
+)
+{
+    unsigned char *out = dest;
+    const unsigned char *in = src;
+    if ((uintptr_t)out <= (uintptr_t)in)
+        return memcpy(dest, src, count);
+    while (count)
+    {
+        count--;
+        out[count] = in[count];
+    }
+    return dest;
+}
+
+void *memset (
+    void *dest, int value, size_t count
+)
+{
+    unsigned char *out = dest;
+    for (size_t i = 0; i < count; i++)
+        out[i] = (unsigned char)value;
+    return dest;
 }

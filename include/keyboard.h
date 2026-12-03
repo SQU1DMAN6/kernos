@@ -1,30 +1,20 @@
 #ifndef KEYBOARD_H
 #define KEYBOARD_H
 
-#define KEYBOARD_DATA_PORT 0x60
-#define KEYBOARD_STATUS_PORT 0x64
+#include <stdint.h>
 
-#define ENTER_KEY_CODE 0x1C
-#define BACKSPACE_KEY_CODE 0x0E
+typedef struct
+{
+    uint64_t processed;
+    uint64_t dropped;
+    uint64_t total_cycles;
+    uint64_t longest_cycles;
+} keyboard_stats_t;
 
-#define LEFT_SHIFT_PRESS 0x2A
-#define LEFT_SHIFT_RELEASE 0xAA
+int keyboard_init (void);
+void keyboard_irq (void);
+int keyboard_pending (void);
+void keyboard_process (void);
+keyboard_stats_t keyboard_stats (void);
 
-#define RIGHT_SHIFT_PRESS 0x36
-#define RIGHT_SHIFT_RELEASE 0xB6
-
-#define CAPSLOCK_KEY_CODE 0x3A
-
-#define ARROW_UP_PRESS 0x48
-#define ARROW_DOWN_PRESS 0x50
-
-#define ARROW_LEFT_PRESS 0x4B
-#define ARROW_RIGHT_PRESS 0x4D
-
-#define HOME_KEY_PRESS 0x47
-#define END_KEY_PRESS 0x4F
-#define DEL_KEY_PRESS 0x53
-
-void keyboard_handler_main (void);
-
-#endif /* KEYBOARD_H */
+#endif

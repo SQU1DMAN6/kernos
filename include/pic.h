@@ -1,7 +1,11 @@
 #ifndef PIC_H
 #define PIC_H
 
-void pic_remap_and_mask (void);
-void pic_enable_timer_and_keyboard (void);
+#define PIC_VECTOR 0x20
 
-#endif /* PIC_H */
+void pic_remap_and_mask (void);
+void pic_unmask (unsigned irq);
+int pic_irq_spurious (unsigned irq);
+void pic_acknowledge (unsigned irq);
+
+#endif

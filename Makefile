@@ -1,152 +1,64 @@
-KERNEL = kernos
-ISO_DIR = iso
-BOOT_DIR = $(ISO_DIR)/boot
-GRUB_DIR = $(BOOT_DIR)/grub
+KERNEL := kernos
+BUILD := build
+ISO_DIR := iso
+BOOT_DIR := $(ISO_DIR)/boot
+GRUB_DIR := $(BOOT_DIR)/grub
 GRUB_MKRESCUE := $(shell command -v grub-mkrescue 2>/dev/null || command -v grub2-mkrescue 2>/dev/null)
-CC = gcc
-CFLAGS = -Iinclude \
-	-m32 \
-	-ffreestanding \
-	-fno-pie \
-	-fno-stack-protector \
-	-nostdlib \
-	-mno-sse -mno-sse2 -mno-mmx -msoft-float
+CC = clang
+CFLAGS = -Iinclude -m64 -ffreestanding -fno-pie -fno-stack-protector \
+	-mno-red-zone -mgeneral-regs-only -fno-asynchronous-unwind-tables -O2 -Wall -Wextra
 
+SOURCES := kernel.c $(wildcard arch/x86_64/*.c drivers/*.c fonts/*.c fs/*.c lib/*.c mm/*.c terminal/*.c)
+OBJECTS := $(SOURCES:%.c=$(BUILD)/%.o) $(BUILD)/entry.o
+
+.PHONY: all iso run clean clangd-check
 all: iso
+iso: $(KERNEL).iso
 
-kasm.o: kernel.asm
-	nasm -f elf32 kernel.asm -o kasm.o
+$(BUILD)/%.o: %.c
+	mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 
+$(BUILD)/entry.o: kernel.asm
+	mkdir -p $(dir $@)
+	nasm -f elf64 $< -o $@
 
-kc.o: kernel.c include/framebuffer.h include/idt.h include/kedr.h \
-	include/kernos8x16.h include/memory.h include/pic.h \
-	include/serial.h include/terminal.h include/timer.h include/vfs.h
-	$(CC) $(CFLAGS) -c kernel.c -o kc.o
-
-drivers/keyboard_map.o: drivers/keyboard_map.c include/keyboard_map.h
-	gcc -Iinclude -m32 -ffreestanding -fno-pie -fno-stack-protector -nostdlib -c drivers/keyboard_map.c -o drivers/keyboard_map.o
-
-drivers/framebuffer.o: drivers/framebuffer.c include/framebuffer.h include/paging.h
-	$(CC) $(CFLAGS) -c drivers/framebuffer.c -o drivers/framebuffer.o
-
-drivers/kedr.o: drivers/kedr.c include/kedr.h include/framebuffer.h
-	$(CC) $(CFLAGS) -c drivers/kedr.c -o drivers/kedr.o
-
-fonts/kernos8x16.o: fonts/kernos8x16.c include/kernos8x16.h
-	gcc $(CFLAGS) -c fonts/kernos8x16.c -o fonts/kernos8x16.o
-
-terminal/terminal.o: terminal/terminal.c include/terminal.h \
-	include/framebuffer.h include/kernos8x16.h include/string.h \
-	include/timer.h
-	$(CC) $(CFLAGS) -c terminal/terminal.c -o terminal/terminal.o
-
-arch/i386/paging.o: arch/i386/paging.c include/paging.h
-	$(CC) $(CFLAGS) -c arch/i386/paging.c -o arch/i386/paging.o
-
-arch/i386/idt.o: arch/i386/idt.c include/idt.h include/pic.h include/io.h
-	gcc -Iinclude -m32 -ffreestanding -fno-pie -fno-stack-protector -nostdlib -c arch/i386/idt.c -o arch/i386/idt.o
-
-arch/i386/pic.o: arch/i386/pic.c include/pic.h include/io.h
-	gcc -Iinclude -m32 -ffreestanding -fno-pie -fno-stack-protector -nostdlib -c arch/i386/pic.c -o arch/i386/pic.o
-
-arch/i386/io.o: arch/i386/io.c include/io.h
-	gcc -Iinclude -m32 -ffreestanding -fno-pie -fno-stack-protector -nostdlib -c arch/i386/io.c -o arch/i386/io.o
-
-arch/i386/keyboard.o: arch/i386/keyboard.c include/keyboard.h include/keyboard_map.h include/terminal.h include/io.h
-	gcc -Iinclude -m32 -ffreestanding -fno-pie -fno-stack-protector -nostdlib -c arch/i386/keyboard.c -o arch/i386/keyboard.o
-
-arch/i386/power.o: arch/i386/power.c include/power.h include/io.h
-	gcc -Iinclude -m32 -ffreestanding -fno-pie \
-	-fno-stack-protector -nostdlib \
-	-c arch/i386/power.c -o arch/i386/power.o
-
-arch/i386/timer.o: arch/i386/timer.c include/timer.h include/io.h
-	gcc -Iinclude -m32 -ffreestanding -fno-pie \
-	-fno-stack-protector -nostdlib \
-	-c arch/i386/timer.c -o arch/i386/timer.o
-
-arch/i386/serial.o: arch/i386/serial.c include/serial.h
-	gcc $(CFLAGS) -c arch/i386/serial.c -o arch/i386/serial.o
-
-lib/string.o: lib/string.c include/string.h
-	gcc -Iinclude -m32 -ffreestanding -fno-pie -fno-stack-protector -nostdlib -c lib/string.c -o lib/string.o
-
-terminal/shell.o: terminal/shell.c include/shell.h include/terminal.h include/string.h
-	gcc -Iinclude -m32 -ffreestanding -fno-pie -fno-stack-protector -nostdlib -c terminal/shell.c -o terminal/shell.o
-
-mm/heap.o: mm/heap.c include/memory.h
-	gcc -Iinclude -m32 -ffreestanding -fno-pie \
-	-fno-stack-protector -nostdlib \
-	-c mm/heap.c -o mm/heap.o
-
-fs/vfs.o: fs/vfs.c
-	$(CC) $(CFLAGS) -c fs/vfs.c -o fs/vfs.o
-
-fs/ramfs.o: fs/ramfs.c
-	$(CC) $(CFLAGS) -c fs/ramfs.c -o fs/ramfs.o
-
-$(BOOT_DIR):
+$(BOOT_DIR)/$(KERNEL): $(OBJECTS) link.ld
 	mkdir -p $(BOOT_DIR)
+	$(LD) -m elf_x86_64 -T link.ld $(OBJECTS) -o $@
+
+$(GRUB_DIR)/grub.cfg: grub.cfg
 	mkdir -p $(GRUB_DIR)
+	cp $< $@
 
-$(BOOT_DIR)/$(KERNEL): \
-	kasm.o \
-	kc.o \
-	drivers/keyboard_map.o \
-	drivers/framebuffer.o \
-	drivers/kedr.o \
-	fonts/kernos8x16.o \
-	terminal/terminal.o \
-	terminal/shell.o \
-	lib/string.o \
-	arch/i386/idt.o \
-	arch/i386/pic.o arch/i386/io.o \
-	arch/i386/keyboard.o \
-	arch/i386/power.o \
-	arch/i386/timer.o \
-	arch/i386/serial.o \
-	arch/i386/paging.o \
-	mm/heap.o \
-	fs/vfs.o \
-	fs/ramfs.o \
-	link.ld | $(BOOT_DIR)
+$(KERNEL).iso: $(BOOT_DIR)/$(KERNEL) $(GRUB_DIR)/grub.cfg
+	$(GRUB_MKRESCUE) -o $@ $(ISO_DIR)
 
-	ld -m elf_i386 -T link.ld \
-	kasm.o \
-	kc.o \
-	drivers/keyboard_map.o \
-	drivers/framebuffer.o \
-	drivers/kedr.o \
-	fonts/kernos8x16.o \
-	terminal/terminal.o \
-	terminal/shell.o \
-	lib/string.o \
-	arch/i386/idt.o \
-	arch/i386/pic.o \
-	arch/i386/io.o \
-	arch/i386/keyboard.o \
-	arch/i386/power.o \
-	arch/i386/timer.o \
-	arch/i386/serial.o \
-	arch/i386/paging.o \
-	mm/heap.o \
-	fs/vfs.o \
-	fs/ramfs.o \
-	-o $(BOOT_DIR)/$(KERNEL)
+compile_commands.json: Makefile $(SOURCES)
+	@printf '%s\n' $(SOURCES) | python3 -c 'import json, os, sys; print(json.dumps([{"directory": os.getcwd(), "file": f, "command": "$(CC) $(CFLAGS) -c " + f} for f in sys.stdin.read().splitlines()], indent=2))' > $@
 
-iso: $(BOOT_DIR)/$(KERNEL)
-	cp grub.cfg $(GRUB_DIR)/grub.cfg
-	$(GRUB_MKRESCUE) -o $(KERNEL).iso $(ISO_DIR)
+clangd-check: compile_commands.json
+	@set -e; for file in $(SOURCES) include/*.h; do \
+		printf 'clangd %s\n' "$$file"; \
+		clangd --tweaks=none --check="$$file" --compile-commands-dir=. --log=error; \
+	done
 
 run: iso
-	qemu-system-x86_64 \
-    	-cpu max \
-    	-m 16M \
-    	-accel tcg \
-    	-machine q35 \
-    	-cdrom $(KERNEL).iso \
-    	-display sdl \
-    	-serial stdio \
+	qemu-system-x86_64 -cpu max -m 64M -accel tcg -machine q35 \
+		-cdrom $(KERNEL).iso -display sdl -serial stdio
 
 clean:
-	rm -rf *.o */*.o */*/*.o iso kernos.iso
+	rm -rf $(BUILD) $(ISO_DIR) $(KERNEL).iso compile_commands.json
+
+-include $(SOURCES:%.c=$(BUILD)/%.d)
+
+$(BUILD)/test-high-framebuffer.o: tests/high_framebuffer.asm
+	mkdir -p $(dir $@)
+	nasm -f elf64 $< -o $@
+
+$(BUILD)/test-high-framebuffer: $(OBJECTS) $(BUILD)/test-high-framebuffer.o link.ld
+	$(LD) -m elf_x86_64 -T link.ld -e test_high_framebuffer $(OBJECTS) $(BUILD)/test-high-framebuffer.o -o $@
+
+.PHONY: qemu-test
+qemu-test: iso $(BUILD)/test-high-framebuffer
+	python3 tests/qemu_boot.py

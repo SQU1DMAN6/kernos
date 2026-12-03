@@ -1,13 +1,14 @@
 #ifndef MEMORY_H
 #define MEMORY_H
 
-void heap_init (void);
+#include <stddef.h>
 
-void *kmalloc (unsigned int size);
+int heap_init (void);
+void *kmalloc (size_t size);
 void kfree (void *ptr);
 
-unsigned int heap_total (void);
-unsigned int heap_used (void);
-unsigned int heap_free (void);
+size_t heap_total (void);
+size_t heap_used (void);
+size_t heap_free (void);
 
 #endif

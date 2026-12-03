@@ -1,7 +1,7 @@
 #include "../../include/timer.h"
 #include "../../include/io.h"
 
-volatile unsigned int timer_ticks = 0;
+volatile uint64_t timer_ticks = 0;
 
 void timer_handler_main (
     void
