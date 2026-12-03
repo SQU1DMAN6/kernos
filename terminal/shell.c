@@ -8,6 +8,7 @@
 #include "../include/string.h"
 #include "../include/terminal.h"
 #include "../include/vfs.h"
+#include "../include/xhci.h"
 
 static char command_history[COMMAND_HISTORY_SIZE]
                            [INPUT_BUFFER_SIZE];
@@ -166,6 +167,10 @@ static void print_input_stats (
                     : 0);
     kprint(", maximum: ");
     kprint_uint(input.longest_cycles);
+    kprint("\nUSB keyboards: ");
+    kprint_uint(xhci_keyboard_count());
+    kprint(", USB reports: ");
+    kprint_uint(xhci_keyboard_reports());
     kprint("\nGlyphs drawn: ");
     kprint_uint(terminal_rendered_cells());
     kprintln();

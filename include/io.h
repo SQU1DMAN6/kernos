@@ -22,6 +22,25 @@ static inline void write_port (
                      "Nd"(port));
 }
 
+static inline uint16_t read_port16 (
+    uint16_t port
+)
+{
+    uint16_t value;
+    __asm__ volatile("inw %1, %0"
+                     : "=a"(value)
+                     : "Nd"(port));
+    return value;
+}
+
+static inline void write_port16 (
+    uint16_t port, uint16_t value
+)
+{
+    __asm__ volatile("outw %0, %1" ::"a"(value),
+                     "Nd"(port));
+}
+
 static inline uint32_t read_port32 (
     uint16_t port
 )

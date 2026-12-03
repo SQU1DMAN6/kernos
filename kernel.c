@@ -1,8 +1,8 @@
 #include "include/acpi.h"
 #include "include/boot.h"
+#include "include/clock.h"
 #include "include/framebuffer.h"
 #include "include/idt.h"
-#include "include/kedr.h"
 #include "include/keyboard.h"
 #include "include/memory.h"
 #include "include/paging.h"
@@ -13,6 +13,7 @@
 #include "include/terminal.h"
 #include "include/timer.h"
 #include "include/vfs.h"
+#include "include/xhci.h"
 
 #define MB_FRAMEBUFFER_RGB 1
 
@@ -129,15 +130,6 @@ void kmain (
     if (!framebuffer_init(&mode))
         boot_error("Unmappable framebuffer");
 
-    if (boot_has_option(&boot, "kedr"))
-    {
-        kedr_run();
-        serial_write_string(
-            "[ BOOT ] KEDR red fill completed\n"
-        );
-        halt();
-    }
-
     if (!terminal_init())
         boot_error(
             "Framebuffer too small for the terminal"
@@ -181,23 +173,52 @@ void kmain (
     irq_set_handler(0, timer_handler_main);
     timer_init();
     pic_unmask(0);
-    int keyboard =
-        acpi_has_legacy_keyboard() && keyboard_init();
+    int firmware_keyboard = acpi_has_legacy_keyboard();
+    int force_keyboard_poll =
+        boot_has_option(&boot, "i8042-probe");
+    // Some firmware omits i8042 even though the ports
+    // respond.
+    int keyboard = keyboard_init();
+    int poll_keyboard = keyboard && (!firmware_keyboard ||
+                                     force_keyboard_poll);
     if (keyboard)
     {
         irq_set_handler(1, keyboard_irq);
         pic_unmask(1);
     }
+    if (poll_keyboard)
+        clock_init();
+    if (!firmware_keyboard)
+        serial_write_string(
+            "[ BOOT ] ACPI reports no i8042 controller\n"
+        );
+    if (force_keyboard_poll)
+        serial_write_string(
+            "[ BOOT ] i8042 diagnostic probe requested\n"
+        );
     serial_write_string(
         keyboard ? "[ BOOT ] i8042 input enabled\n"
                  : "[ BOOT ] i8042 input unavailable\n"
     );
-    kprint(
-        keyboard
-            ? "[  OK  ] Timer and PS/2 keyboard enabled\n"
-            : "[ INFO ] Firmware has no usable PS/2 "
-              "keyboard\n"
-    );
+    if (poll_keyboard)
+        serial_write_string(
+            "[ BOOT ] i8042 polling enabled\n"
+        );
+
+    unsigned usb_hosts = xhci_init();
+    if (poll_keyboard)
+        kprint("[  OK  ] PS/2 keyboard enabled (IRQ and "
+               "polling)\n");
+    else if (keyboard)
+        kprint(
+            "[  OK  ] Timer and PS/2 keyboard enabled\n"
+        );
+    else if (usb_hosts)
+        kprint("[ INFO ] PS/2 unavailable; scanning for "
+               "USB keyboards\n");
+    else
+        kprint("[ INFO ] No usable PS/2 or USB keyboard "
+               "controller\n");
     kprint("\nWelcome to Kernos 0.5, written by Quan Thai\n"
            "Type 'help' for info on commands.\n\n");
     shell_prompt();
@@ -207,6 +228,10 @@ void kmain (
     __asm__ volatile("sti" ::: "memory");
     for (;;)
     {
+        if (usb_hosts)
+            usb_hosts = xhci_poll();
+        if (poll_keyboard)
+            keyboard_poll();
         keyboard_process();
         uint64_t tick = timer_ticks;
         render_terminal();
@@ -214,9 +239,10 @@ void kmain (
         // Close the gap where IRQ1 could enqueue input just
         // before halt.
         __asm__ volatile("cli" ::: "memory");
-        if (!keyboard_pending() && timer_ticks == tick)
+        if (!usb_hosts && !poll_keyboard &&
+            !keyboard_pending() && timer_ticks == tick)
             __asm__ volatile("sti; hlt" ::: "memory");
         else
-            __asm__ volatile("sti" ::: "memory");
+            __asm__ volatile("sti; pause" ::: "memory");
     }
 }

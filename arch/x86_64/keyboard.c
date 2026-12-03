@@ -1,4 +1,5 @@
 #include "../../include/keyboard.h"
+#include "../../include/clock.h"
 #include "../../include/io.h"
 #include "../../include/keyboard_map.h"
 #include "../../include/shell.h"
@@ -20,7 +21,14 @@ typedef struct
     uint8_t code;
 } scan_byte_t;
 
+typedef struct
+{
+    uint8_t code, extended, shifted;
+} key_event_t;
+
 static scan_byte_t queue[QUEUE_CAPACITY];
+static key_event_t key_events[QUEUE_CAPACITY];
+static unsigned key_head, key_tail;
 static unsigned head, tail;
 static uint64_t drops, handled_drops;
 static keyboard_stats_t stats;
@@ -28,7 +36,7 @@ static int has_tsc;
 
 static unsigned shifts;
 static unsigned pause_bytes;
-static int caps_lock, caps_down, extended;
+static int caps_lock, caps_down, extended, redraw_pending;
 
 static int controller_ready (
     void
@@ -110,7 +118,7 @@ static uint64_t read_cycles (
     return ((uint64_t)high << 32) | low;
 }
 
-void keyboard_irq (
+static void drain_controller (
     void
 )
 {
@@ -143,6 +151,30 @@ void keyboard_irq (
     }
 }
 
+void keyboard_irq (
+    void
+)
+{
+    drain_controller();
+}
+
+void keyboard_poll (
+    void
+)
+{
+    static uint64_t next_poll;
+    uint64_t now = clock_ms();
+    if (now < next_poll)
+        return;
+
+    next_poll = now + 1;
+
+    // IRQ1 and the poller read the same output buffer.
+    uint64_t flags = interrupts_save();
+    drain_controller();
+    interrupts_restore(flags);
+}
+
 int keyboard_pending (
     void
 )
@@ -153,30 +185,12 @@ int keyboard_pending (
                handled_drops;
 }
 
-static int handle_scan_byte (
-    uint8_t code
+static int apply_key (
+    uint8_t code, int is_extended, int shifted
 )
 {
-    if (pause_bytes)
+    if (is_extended)
     {
-        pause_bytes--;
-        return 0;
-    }
-    if (code == 0xE1)
-    {
-        pause_bytes = 5;
-        extended = 0;
-        return 0;
-    }
-    if (code == 0xE0)
-    {
-        extended = 1;
-        return 0;
-    }
-
-    if (extended)
-    {
-        extended = 0;
         switch (code)
         {
         case 0x4B:
@@ -207,28 +221,12 @@ static int handle_scan_byte (
         }
     }
 
-    int released = (code & 0x80) != 0;
-    code &= 0x7F;
-    if (code == 0x2A || code == 0x36)
-    {
-        unsigned mask = code == 0x2A ? 1 : 2;
-        if (released)
-            shifts &= ~mask;
-        else
-            shifts |= mask;
-        return 0;
-    }
-
     if (code == 0x3A)
     {
-        if (!released && !caps_down)
-            caps_lock = !caps_lock;
-        caps_down = !released;
+        caps_lock = !caps_lock;
         return 0;
     }
 
-    if (released)
-        return 0;
     if (code == 0x1C)
     {
         execute_command();
@@ -241,8 +239,8 @@ static int handle_scan_byte (
         return 1;
     }
 
-    char character = shifts ? keyboard_shift_map[code]
-                            : keyboard_map[code];
+    char character = shifted ? keyboard_shift_map[code]
+                             : keyboard_map[code];
     if (caps_lock && character >= 'a' && character <= 'z')
         character -= 'a' - 'A';
     else if (caps_lock && character >= 'A' &&
@@ -258,6 +256,68 @@ static int handle_scan_byte (
     input_buffer[input_cursor++] = character;
     input_length++;
     return 1;
+}
+
+void keyboard_key_press (
+    uint8_t code, int is_extended, int shifted
+)
+{
+    if (code >= 128)
+        return;
+    if (key_head - key_tail == QUEUE_CAPACITY)
+    {
+        stats.dropped++;
+        return;
+    }
+    key_events[key_head++ % QUEUE_CAPACITY] =
+        (key_event_t){code, is_extended != 0, shifted != 0};
+}
+
+static void handle_scan_byte (
+    uint8_t code
+)
+{
+    if (pause_bytes)
+    {
+        pause_bytes--;
+        return;
+    }
+    if (code == 0xE1)
+    {
+        pause_bytes = 5;
+        extended = 0;
+        return;
+    }
+    if (code == 0xE0)
+    {
+        extended = 1;
+        return;
+    }
+
+    int is_extended = extended;
+    extended = 0;
+    int released = (code & 0x80) != 0;
+    code &= 0x7F;
+    if (!is_extended && (code == 0x2A || code == 0x36))
+    {
+        unsigned mask = code == 0x2A ? 1 : 2;
+        if (released)
+            shifts &= ~mask;
+        else
+            shifts |= mask;
+        return;
+    }
+
+    if (!is_extended && code == 0x3A)
+    {
+        if (!released && !caps_down)
+            keyboard_key_press(code, 0, shifts);
+        caps_down = !released;
+        return;
+    }
+
+    if (!released)
+        keyboard_key_press(code, is_extended, shifts);
 }
 
 void keyboard_process (
@@ -285,7 +345,6 @@ void keyboard_process (
         caps_down = extended = 0;
     }
 
-    int changed = 0;
     for (unsigned i = 0; i < 64; i++)
     {
         unsigned index =
@@ -303,11 +362,21 @@ void keyboard_process (
         stats.total_cycles += elapsed;
         if (elapsed > stats.longest_cycles)
             stats.longest_cycles = elapsed;
-        changed |= handle_scan_byte(event.code);
+        handle_scan_byte(event.code);
     }
 
-    if (changed)
+    while (key_head != key_tail)
+    {
+        key_event_t key =
+            key_events[key_tail++ % QUEUE_CAPACITY];
+        redraw_pending |=
+            apply_key(key.code, key.extended, key.shifted);
+    }
+    if (redraw_pending)
+    {
+        redraw_pending = 0;
         redraw_input_line();
+    }
 }
 
 keyboard_stats_t keyboard_stats (

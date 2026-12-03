@@ -17,12 +17,13 @@ typedef struct
 
 typedef struct
 {
-    const volatile uint8_t *ecam;
+    volatile uint8_t *ecam;
     uint16_t segment;
     unsigned first_bus, last_bus;
 } config_region_t;
 
 static pci_device_t devices[MAX_DEVICES];
+static volatile uint8_t *config_windows[MAX_DEVICES];
 static size_t stored, discovered;
 static int using_ecam, using_ports;
 
@@ -86,6 +87,15 @@ static void scan (
                 uint32_t class = config_read(
                     region, bus, slot, function, 8
                 );
+                if (region->ecam)
+                {
+                    size_t offset =
+                        ((size_t)(bus - region->first_bus)
+                         << 20) |
+                        (slot << 15) | (function << 12);
+                    config_windows[stored] =
+                        region->ecam + offset;
+                }
                 devices[stored++] = (pci_device_t){
                     .segment = region->segment,
                     .bus = bus,
@@ -139,7 +149,7 @@ void pci_init (
             size_t length = (size_t)(entry.last_bus -
                                      entry.first_bus + 1)
                             << 20;
-            const volatile uint8_t *ecam = vm_map_physical(
+            volatile uint8_t *ecam = vm_map_physical(
                 physical, length, VM_DEVICE
             );
             if (!ecam)
@@ -233,4 +243,58 @@ const char *pci_device_class (
     default:
         return "Other";
     }
+}
+
+static uint32_t port_config_address (
+    const pci_device_t *device, unsigned offset
+)
+{
+    return 0x80000000U | ((uint32_t)device->bus << 16) |
+           (device->slot << 11) | (device->function << 8) |
+           offset;
+}
+
+uint32_t pci_read_config32 (
+    const pci_device_t *device, unsigned offset
+)
+{
+    volatile uint8_t *window =
+        config_windows[device - devices];
+    if (offset >= 256 || (offset & 3))
+        return UINT32_MAX;
+    if (window)
+        return *(volatile uint32_t *)(window + offset);
+
+    uint32_t saved = read_port32(CONFIG_ADDRESS);
+    write_port32(CONFIG_ADDRESS,
+                 port_config_address(device, offset));
+    uint32_t value = read_port32(CONFIG_DATA);
+    write_port32(CONFIG_ADDRESS, saved);
+    return value;
+}
+
+uint16_t pci_update_command (
+    const pci_device_t *device, uint16_t set, uint16_t clear
+)
+{
+    volatile uint8_t *window =
+        config_windows[device - devices];
+    // Use a word access so PCI Status write-one-to-clear
+    // bits are untouched.
+    if (window)
+    {
+        volatile uint16_t *command =
+            (volatile uint16_t *)(window + 4);
+        *command = (*command & ~clear) | set;
+        return *command;
+    }
+
+    uint32_t saved = read_port32(CONFIG_ADDRESS);
+    write_port32(CONFIG_ADDRESS,
+                 port_config_address(device, 4));
+    write_port16(CONFIG_DATA,
+                 (read_port16(CONFIG_DATA) & ~clear) | set);
+    uint16_t value = read_port16(CONFIG_DATA);
+    write_port32(CONFIG_ADDRESS, saved);
+    return value;
 }
