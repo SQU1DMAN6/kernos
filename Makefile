@@ -18,23 +18,30 @@ kasm.o: kernel.asm
 	nasm -f elf32 kernel.asm -o kasm.o
 
 
-kc.o: kernel.c include/keyboard_map.h include/terminal.h include/idt.h include/pic.h include/serial.h include/kedr.h
-	gcc -Iinclude -m32 -ffreestanding -fno-pie -fno-stack-protector -nostdlib -c kernel.c -o kc.o
+kc.o: kernel.c include/framebuffer.h include/idt.h include/kedr.h \
+	include/kernos8x16.h include/memory.h include/pic.h \
+	include/serial.h include/terminal.h include/timer.h include/vfs.h
+	$(CC) $(CFLAGS) -c kernel.c -o kc.o
 
 drivers/keyboard_map.o: drivers/keyboard_map.c include/keyboard_map.h
 	gcc -Iinclude -m32 -ffreestanding -fno-pie -fno-stack-protector -nostdlib -c drivers/keyboard_map.c -o drivers/keyboard_map.o
 
-drivers/framebuffer.o: drivers/framebuffer.c include/framebuffer.h
-	gcc $(CFLAGS) -c drivers/framebuffer.c -o drivers/framebuffer.o
+drivers/framebuffer.o: drivers/framebuffer.c include/framebuffer.h include/paging.h
+	$(CC) $(CFLAGS) -c drivers/framebuffer.c -o drivers/framebuffer.o
 
-drivers/kedr.o: drivers/kedr.c include/kedr.h include/kernos8x16.h
-	gcc $(CFLAGS) -c drivers/kedr.c -o drivers/kedr.o
+drivers/kedr.o: drivers/kedr.c include/kedr.h include/framebuffer.h
+	$(CC) $(CFLAGS) -c drivers/kedr.c -o drivers/kedr.o
 
 fonts/kernos8x16.o: fonts/kernos8x16.c include/kernos8x16.h
 	gcc $(CFLAGS) -c fonts/kernos8x16.c -o fonts/kernos8x16.o
 
-terminal/terminal.o: terminal/terminal.c include/terminal.h include/keyboard_map.h
-	gcc -Iinclude -m32 -ffreestanding -fno-pie -fno-stack-protector -nostdlib -c terminal/terminal.c -o terminal/terminal.o
+terminal/terminal.o: terminal/terminal.c include/terminal.h \
+	include/framebuffer.h include/kernos8x16.h include/string.h \
+	include/timer.h
+	$(CC) $(CFLAGS) -c terminal/terminal.c -o terminal/terminal.o
+
+arch/i386/paging.o: arch/i386/paging.c include/paging.h
+	$(CC) $(CFLAGS) -c arch/i386/paging.c -o arch/i386/paging.o
 
 arch/i386/idt.o: arch/i386/idt.c include/idt.h include/pic.h include/io.h
 	gcc -Iinclude -m32 -ffreestanding -fno-pie -fno-stack-protector -nostdlib -c arch/i386/idt.c -o arch/i386/idt.o
@@ -98,6 +105,7 @@ $(BOOT_DIR)/$(KERNEL): \
 	arch/i386/power.o \
 	arch/i386/timer.o \
 	arch/i386/serial.o \
+	arch/i386/paging.o \
 	mm/heap.o \
 	fs/vfs.o \
 	fs/ramfs.o \
@@ -120,6 +128,7 @@ $(BOOT_DIR)/$(KERNEL): \
 	arch/i386/power.o \
 	arch/i386/timer.o \
 	arch/i386/serial.o \
+	arch/i386/paging.o \
 	mm/heap.o \
 	fs/vfs.o \
 	fs/ramfs.o \

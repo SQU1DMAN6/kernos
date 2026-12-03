@@ -14,4 +14,5 @@ SECTIONS
     .rodata    : { *(.rodata*)   }
     .data      : { *(.data)      }
     .bss       : { *(COMMON) *(.bss) }
+    ASSERT(. <= 0x40000000, "Kernel exceeds the PAE identity map")
 }

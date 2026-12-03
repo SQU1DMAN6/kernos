@@ -2,6 +2,6 @@
 #define PIC_H
 
 void pic_remap_and_mask (void);
-void kb_init (void);
+void pic_enable_timer_and_keyboard (void);
 
 #endif /* PIC_H */

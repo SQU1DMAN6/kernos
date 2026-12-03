@@ -1,14 +1,9 @@
 #include "../include/terminal.h"
 #include "../include/framebuffer.h"
 #include "../include/kernos8x16.h"
-#include "../include/keyboard_map.h"
-#include "../include/shell.h"
 #include "../include/string.h"
 #include "../include/timer.h"
-#include <stddef.h>
 #include <stdint.h>
-
-char *vidptr = (char *)0xb8000;
 
 char term[TERM_H][TERM_W];
 unsigned int term_x = 0;
@@ -29,22 +24,34 @@ char command_history[32][INPUT_BUFFER_SIZE];
 unsigned int history_count = 0;
 int history_index = -1;
 
-static const char *PRIMARY_PROMPT = "=> ";
-static const char *CONTINUATION_PROMPT = " > ";
+static const char PRIMARY_PROMPT[] = "=> ";
+static const char CONTINUATION_PROMPT[] = " > ";
 
 static uint32_t fg_colour = 0xFFFFFF;
 static uint32_t bg_colour = 0x000000;
 
-static unsigned int cursor_visible = 1;
-static unsigned int last_cursor_tick = 0;
+static volatile int terminal_dirty = 1;
 
-static int terminal_dirty = 1;
+static unsigned int prev_cursor_x;
+static unsigned int prev_cursor_y;
 
-static int prev_cursor_x = 0;
-static int prev_cursor_y = 0;
+static unsigned int terminal_rows (
+    void
+)
+{
+    unsigned int rows =
+        framebuffer.height / KERNOS_FONT_HEIGHT;
+    return rows < TERM_H ? rows : TERM_H;
+}
 
-extern void write_port (unsigned short port,
-                        unsigned char data);
+static unsigned int terminal_columns (
+    void
+)
+{
+    unsigned int columns =
+        framebuffer.width / KERNOS_FONT_WIDTH;
+    return columns < TERM_W ? columns : TERM_W;
+}
 
 void terminal_set_colour (
     uint32_t fg, uint32_t bg
@@ -58,9 +65,6 @@ static void draw_char_fb (
     int cx, int cy, char c
 )
 {
-    if ((unsigned char)c >= 256)
-        return;
-
     int px = cx * KERNOS_FONT_WIDTH;
     int py = cy * KERNOS_FONT_HEIGHT;
 
@@ -97,39 +101,26 @@ static void draw_cursor_fb (
     }
 }
 
-void update_cursor (
-    void
-)
-{
-    unsigned short position =
-        ((cursor_y - scroll_offset) * TERM_W) + cursor_x;
-
-    // Send high byte
-    write_port(0x3D4, 14);
-    write_port(0x3D5, (position >> 8) & 0xFF);
-
-    // Send low byte
-    write_port(0x3D4, 15);
-    write_port(0x3D5, position & 0xFF);
-}
-
 void scroll_terminal (
     void
 )
 {
+    unsigned int rows = terminal_rows();
+    unsigned int columns = terminal_columns();
+
     // Move every row up by one
-    for (unsigned int y = 1; y < TERM_H; y++)
+    for (unsigned int y = 1; y < rows; y++)
     {
-        for (unsigned int x = 0; x < TERM_W; x++)
+        for (unsigned int x = 0; x < columns; x++)
         {
             term[y - 1][x] = term[y][x];
         }
     }
 
     // Clear the bottom row
-    for (unsigned int x = 0; x < TERM_W; x++)
+    for (unsigned int x = 0; x < columns; x++)
     {
-        term[TERM_H - 1][x] = 0;
+        term[rows - 1][x] = 0;
     }
 
     // Move prompt up with the scroll to keep it visible
@@ -145,48 +136,19 @@ void term_put_char (
     char c
 )
 {
-    if (cursor_x >= TERM_W)
-    {
-        cursor_x = 0;
-        cursor_y++;
-    }
-
     if (c == '\n')
     {
-        cursor_x = 0;
-        cursor_y++;
-
-        if (cursor_y >= VISIBLE_ROWS)
-        {
-            scroll_terminal();
-            cursor_y = VISIBLE_ROWS - 1;
-        }
-
-        update_cursor();
+        kprintln();
         return;
     }
 
-    if (cursor_y >= VISIBLE_ROWS)
+    if (cursor_x >= terminal_columns())
     {
-        scroll_terminal();
-        cursor_y = VISIBLE_ROWS - 1;
+        kprintln();
     }
 
-    if (cursor_x >= TERM_W)
-    {
-        cursor_x = 0;
-        cursor_y++;
-    }
-
-    if (cursor_y < TERM_H && cursor_x < TERM_W)
-    {
-        term[cursor_y][cursor_x] = c;
-        terminal_dirty = 1;
-    }
-
-    cursor_x++;
-
-    update_cursor();
+    term[cursor_y][cursor_x++] = c;
+    terminal_dirty = 1;
 }
 
 void redraw_input_line (void);
@@ -246,7 +208,10 @@ void render_terminal ()
     if (!terminal_dirty)
         return;
 
-    for (unsigned int fb_y = 0; fb_y < VISIBLE_ROWS; fb_y++)
+    terminal_dirty = 0;
+    unsigned int rows = terminal_rows();
+    unsigned int columns = terminal_columns();
+    for (unsigned int fb_y = 0; fb_y < rows; fb_y++)
     {
         unsigned int term_y = fb_y + scroll_offset;
 
@@ -255,49 +220,40 @@ void render_terminal ()
             continue;
         }
 
-        for (unsigned int x = 0; x < TERM_W; x++)
+        for (unsigned int x = 0; x < columns; x++)
         {
             draw_char_fb(x, fb_y, term[term_y][x]);
         }
     }
-
-    terminal_dirty = 0;
 }
 
 void render_cursor (
     void
 )
 {
-    // Adjust cursor position for scroll offset
-    int fb_cursor_x = cursor_x;
-    int fb_cursor_y = cursor_y - scroll_offset;
+    unsigned int rows = terminal_rows();
+    unsigned int columns = terminal_columns();
+    unsigned int x = cursor_x;
+    unsigned int y = cursor_y;
 
-    if (fb_cursor_y >= 0 && fb_cursor_y < VISIBLE_ROWS)
+    // Erase the previous cursor by redrawing its cell.
+    if (prev_cursor_x < columns &&
+        prev_cursor_y >= scroll_offset &&
+        prev_cursor_y - scroll_offset < rows)
     {
-        // Erase the previous cursor by redrawing that cell
-        if (prev_cursor_y >= scroll_offset &&
-            prev_cursor_y - scroll_offset < VISIBLE_ROWS)
-        {
-            draw_char_fb(
-                prev_cursor_x,
-                prev_cursor_y - scroll_offset,
-                term[prev_cursor_y][prev_cursor_x]
-            );
-        }
-
-        if ((timer_ticks % 50) < 25)
-        {
-            draw_cursor_fb(fb_cursor_x, fb_cursor_y);
-        }
-
-        if ((timer_ticks % 50) > 25)
-        {
-            terminal_dirty = 1;
-        }
+        draw_char_fb(prev_cursor_x,
+                     prev_cursor_y - scroll_offset,
+                     term[prev_cursor_y][prev_cursor_x]);
     }
 
-    prev_cursor_x = cursor_x;
-    prev_cursor_y = cursor_y;
+    if (x < columns && y >= scroll_offset &&
+        y - scroll_offset < rows && timer_ticks % 50 < 25)
+    {
+        draw_cursor_fb(x, y - scroll_offset);
+    }
+
+    prev_cursor_x = x;
+    prev_cursor_y = y;
 }
 
 void kprintln (
@@ -307,13 +263,12 @@ void kprintln (
     cursor_x = 0;
     cursor_y++;
 
-    if (cursor_y >= VISIBLE_ROWS)
+    unsigned int rows = terminal_rows();
+    if (cursor_y >= rows)
     {
         scroll_terminal();
-        cursor_y = VISIBLE_ROWS - 1;
+        cursor_y = rows - 1;
     }
-
-    update_cursor();
 }
 
 void kprint (
@@ -358,6 +313,12 @@ void shell_prompt (
     void
 )
 {
+    if (cursor_x + sizeof(PRIMARY_PROMPT) >
+        terminal_columns())
+    {
+        kprintln();
+    }
+
     prompt_x = cursor_x;
     prompt_y = cursor_y;
 
@@ -378,63 +339,34 @@ void clear_screen (
     }
 
     // Clear framebuffer
-    for (unsigned int y = 0; y < framebuffer.height; y++)
-    {
-        for (unsigned int x = 0; x < framebuffer.width; x++)
-        {
-            put_pixel(x, y, bg_colour);
-        }
-    }
+    framebuffer_fill(bg_colour);
 
     // Reset cursor position
     cursor_x = 0;
     cursor_y = 0;
 
-    update_cursor();
-}
-
-void clear_input_line (
-    void
-)
-{
-    unsigned int total = 3 + input_length;
-
-    unsigned int lines = (prompt_x + total) / TERM_W + 1;
-
-    for (unsigned int y = 0; y < lines; y++)
-    {
-        unsigned int row = prompt_y + y;
-
-        if (row >= TERM_H)
-        {
-            break;
-        }
-
-        for (unsigned int x = 0; x < TERM_W; x++)
-        {
-            term[row][x] = 0;
-        }
-    }
-
-    cursor_x = prompt_x;
-    cursor_y = prompt_y;
-
-    update_cursor();
+    terminal_dirty = 1;
 }
 
 void redraw_input_line (
     void
 )
 {
-    clear_input_line();
-
-    terminal_dirty = 1;
-
-    cursor_x = prompt_x;
-    cursor_y = prompt_y;
-
     unsigned int x = prompt_x;
     unsigned int y = prompt_y;
+    unsigned int rows = terminal_rows();
+    unsigned int columns = terminal_columns();
+
+    // The input occupies the display from the prompt down.
+    for (unsigned int row = prompt_y; row < rows; row++)
+    {
+        unsigned int start = row == prompt_y ? prompt_x : 0;
+        for (unsigned int column = start; column < columns;
+             column++)
+        {
+            term[row][column] = 0;
+        }
+    }
 
     for (unsigned int i = 0; PRIMARY_PROMPT[i]; i++)
     {
@@ -443,34 +375,22 @@ void redraw_input_line (
 
     for (unsigned int i = 0; i < input_length; i++)
     {
-        if (x >= TERM_W)
+        if (x >= columns)
         {
             x = 0;
             y++;
 
-            if (y >= TERM_H)
+            if (y >= rows)
             {
                 scroll_terminal();
-                y = TERM_H - 1;
+                y = rows - 1;
             }
-
-            x = 0;
 
             for (unsigned int j = 0; CONTINUATION_PROMPT[j];
                  j++)
             {
                 term[y][x++] = CONTINUATION_PROMPT[j];
             }
-        }
-
-        if (y >= TERM_H)
-        {
-            break;
-        }
-
-        if (x >= TERM_W)
-        {
-            continue;
         }
 
         term[y][x++] = input_buffer[i];
@@ -483,7 +403,7 @@ void redraw_input_line (
     {
         x++;
 
-        if (x >= TERM_W)
+        if (x >= columns)
         {
             y++;
             x = strlen(PRIMARY_PROMPT);
@@ -491,7 +411,6 @@ void redraw_input_line (
     }
 
     cursor_x = x;
-    cursor_y = y;
-
-    update_cursor();
+    cursor_y = y < rows ? y : rows - 1;
+    terminal_dirty = 1;
 }

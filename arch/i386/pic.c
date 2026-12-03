@@ -26,12 +26,11 @@ void pic_remap_and_mask (
     write_port(0xA1, 0xFF);
 }
 
-void kb_init (
+void pic_enable_timer_and_keyboard (
     void
 )
 {
-    // Enable keyboard IRQ1 on master (bit 1 cleared), mask
-    // all slave IRQs.
+    // Unmask IRQ0 (timer) and IRQ1 (keyboard) only.
     write_port(0x21, 0xFC);
     write_port(0xA1, 0xFF);
 }

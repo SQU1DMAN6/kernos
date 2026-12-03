@@ -15,11 +15,11 @@ header_start:
 
     ; Framebuffer request tag
     dw 5    ; type = framebuffer request
-    dw 0    ; flags
+    dw 0    ; required
     dd 20   ; size
-    dd 640  ; width
-    dd 480  ; height
-    dd 32   ; bpp
+    dd 0    ; let GRUB select the geometry
+    dd 0
+    dd 0
 
     align 8 ; Pad to the next 8-byte boundary
 
@@ -40,9 +40,6 @@ global load_idt
 extern kmain
 extern keyboard_handler_main
 extern timer_handler_main
-extern serial_init
-extern serial_write_char
-; All this external stuff is done in the C files somewhere
 
 gdt_start:
     dq 0
@@ -86,27 +83,35 @@ load_idt:
     ret
 
 global timer_handler
+global spurious_irq7
+global spurious_irq15
+
+%macro handle_irq 1
+    pushad
+    mov ebx, esp
+    and esp, -16
+    cld
+    call %1
+    mov esp, ebx
+
+    mov al, 0x20
+    out 0x20, al
+
+    popad
+    iretd
+%endmacro
 
 timer_handler:
-    pusha
-
-    call timer_handler_main
-
-    mov al, 0x20
-    out 0x20, al
-
-    popa
-    iretd
-
+    handle_irq timer_handler_main
 keyboard_handler:
-    pusha
-
-    call keyboard_handler_main
-
+    handle_irq keyboard_handler_main
+spurious_irq7:
+    iretd
+spurious_irq15:
+    push eax
     mov al, 0x20
     out 0x20, al
-
-    popa
+    pop eax
     iretd
 
 _start:
@@ -137,21 +142,6 @@ _start:
     mov esp, stack_space
     and esp, 0xFFFFFFF0
 
-    ; Initialise COM1 serial diagnostics.
-    call serial_init
-
-    ; Marker S: stack established.
-    sub esp, 12
-    push dword 'S'
-    call serial_write_char
-    add esp, 16
-
-    ; Marker K: about to enter kmain.
-    sub esp, 12
-    push dword 'K'
-    call serial_write_char
-    add esp, 16
-
     ; Preserve 16-byte alignment before kmain().
     sub esp, 8
 
@@ -172,3 +162,5 @@ section .bss
     resb 8192 ; Reserve 8192 bytes of memory with no value
 
 stack_space:
+
+section .note.GNU-stack noalloc noexec nowrite progbits

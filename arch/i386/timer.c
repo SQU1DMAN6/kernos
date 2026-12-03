@@ -8,8 +8,6 @@ void timer_handler_main (
 )
 {
     timer_ticks++;
-
-    write_port(0x20, 0x20);
 }
 
 void timer_init (

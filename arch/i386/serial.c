@@ -9,6 +9,9 @@
 #define SERIAL_LINE (COM1_BASE + 3)
 #define SERIAL_MODEM (COM1_BASE + 4)
 #define SERIAL_STATUS (COM1_BASE + 5)
+#define SERIAL_SCRATCH (COM1_BASE + 7)
+
+static int serial_available;
 
 static inline void outb (
     uint16_t port, uint8_t value
@@ -36,14 +39,28 @@ void serial_init (
     void
 )
 {
+    // An absent UART may return a fixed value on I/O reads.
+    // Check that the scratch register can hold both
+    // patterns.
+    uint8_t scratch = inb(SERIAL_SCRATCH);
+    outb(SERIAL_SCRATCH, 0x55);
+    int matches = inb(SERIAL_SCRATCH) == 0x55;
+    outb(SERIAL_SCRATCH, 0xAA);
+    serial_available =
+        matches && inb(SERIAL_SCRATCH) == 0xAA;
+    outb(SERIAL_SCRATCH, scratch);
+    if (!serial_available)
+    {
+        return;
+    }
+
     // Disable UART interrupts
     outb(SERIAL_INTERRUPT, 0x00);
 
     // Enable divisor latch access
     outb(SERIAL_LINE, 0x80);
 
-    // Divisor 3 = 38400 baud with 115200 Hz base...
-    // buzzwords.
+    // Divisor 3 selects 38,400 baud.
     outb(SERIAL_DATA, 0x03);
     outb(SERIAL_INTERRUPT, 0x00);
 
@@ -61,6 +78,11 @@ void serial_write_char (
     char c
 )
 {
+    if (!serial_available)
+    {
+        return;
+    }
+
     uint32_t timeout = 100000;
 
     while (timeout--)
@@ -71,6 +93,8 @@ void serial_write_char (
             return;
         }
     }
+
+    serial_available = 0;
 }
 
 void serial_write_string (

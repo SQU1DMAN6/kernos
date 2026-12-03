@@ -7,11 +7,6 @@
 
 #define TERM_W 128
 #define TERM_H 80
-#define VISIBLE_ROWS                                       \
-    (framebuffer.height / KERNOS_FONT_HEIGHT)
-#define VISIBLE_COLS (framebuffer.width / KERNOS_FONT_WIDTH)
-
-extern char *vidptr;
 extern char term[TERM_H][TERM_W];
 extern unsigned int cursor_x;
 extern unsigned int cursor_y;
@@ -24,7 +19,6 @@ extern unsigned int input_cursor;
 extern unsigned int history_count;
 extern int history_index;
 
-void update_cursor (void);
 void render_terminal (void);
 void render_cursor (void);
 void term_put_char (char c);
