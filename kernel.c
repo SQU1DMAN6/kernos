@@ -247,9 +247,8 @@ void kmain (
     kprint("[  OK  ] Timer and keyboard IRQs unmasked\n");
     kprintln();
 
-    kprint(
-        "        Welcome to Kernos, written by Quan Thai\n"
-    );
+    kprint("        Welcome to Kernos, v0, written by Quan "
+           "Thai\n");
     kprint("        Type 'help' for information on "
            "available commands\n\n");
 
