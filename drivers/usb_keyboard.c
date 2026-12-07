@@ -65,8 +65,10 @@ static const uint8_t key_positions[0x65] = {
     0x35,
     0x3A,
     [0x4A] = EXTENDED | 0x47,
+    [0x4B] = EXTENDED | 0x49,
     [0x4C] = EXTENDED | 0x53,
     EXTENDED | 0x4F,
+    [0x4E] = EXTENDED | 0x51,
     [0x4F] = EXTENDED | 0x4D,
     EXTENDED | 0x4B,
     EXTENDED | 0x50,
@@ -100,7 +102,8 @@ static void key_press (
     if (key)
         keyboard_key_press(key & 0x7F,
                            key & EXTENDED,
-                           keyboard->modifiers & 0x22);
+                           keyboard->modifiers & 0x22,
+                           keyboard->modifiers & 0x11);
 }
 
 static int contains (

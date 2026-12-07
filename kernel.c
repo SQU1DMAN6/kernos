@@ -1,15 +1,19 @@
 #include "include/acpi.h"
+#include "include/block.h"
 #include "include/boot.h"
 #include "include/clock.h"
 #include "include/framebuffer.h"
 #include "include/idt.h"
 #include "include/keyboard.h"
+#include "include/kvim.h"
 #include "include/memory.h"
 #include "include/paging.h"
 #include "include/pci.h"
 #include "include/pic.h"
 #include "include/pmm.h"
 #include "include/serial.h"
+#include "include/shell.h"
+#include "include/storage.h"
 #include "include/terminal.h"
 #include "include/timer.h"
 #include "include/vfs.h"
@@ -125,6 +129,8 @@ void kmain (
     serial_write_hex32(mode.height);
     serial_write_string(" bpp ");
     serial_write_hex32(mode.bpp);
+    serial_write_string(" pitch ");
+    serial_write_hex32(mode.pitch);
     serial_write_char('\n');
 
     if (!framebuffer_init(&mode))
@@ -135,7 +141,7 @@ void kmain (
             "Framebuffer too small for the terminal"
         );
 
-    kprint("Booting Kernos 0.5 in x86_64 long mode\n");
+    kprint("Booting Kernos 0.7.5 in x86_64 long mode\n");
     render_terminal();
     serial_write_string(
         "[ BOOT ] First terminal frame drawn\n"
@@ -154,12 +160,16 @@ void kmain (
     if (!heap_init())
         boot_error("Could not reserve the kernel heap");
 
-    fs_init();
+    if (vfs_init() < 0)
+        boot_error("Could not mount RAM filesystem");
     kprint("[  OK  ] Physical memory, heap and RAM file "
            "system\n");
 
     acpi_init(&boot);
     pci_init();
+    ahci_init();
+    nvme_init();
+    storage_init();
     serial_write_string("[ BOOT ] PCI ");
     serial_write_string(pci_access_method());
     serial_write_string(" functions ");
@@ -206,6 +216,8 @@ void kmain (
         );
 
     unsigned usb_hosts = xhci_init();
+    keyboard_set_polling(poll_keyboard, usb_hosts);
+    terminal_expand_history();
     if (poll_keyboard)
         kprint("[  OK  ] PS/2 keyboard enabled (IRQ and "
                "polling)\n");
@@ -219,8 +231,10 @@ void kmain (
     else
         kprint("[ INFO ] No usable PS/2 or USB keyboard "
                "controller\n");
-    kprint("\nWelcome to Kernos 0.5, written by Quan Thai\n"
-           "Type 'help' for info on commands.\n\n");
+    kprint(
+        "\nWelcome to Kernos 0.7.5, written by Quan Thai\n"
+        "Type 'help' for info on commands.\n\n"
+    );
     shell_prompt();
     render_terminal();
     serial_write_string("[ BOOT ] Shell prompt drawn\n");
@@ -228,19 +242,17 @@ void kmain (
     __asm__ volatile("sti" ::: "memory");
     for (;;)
     {
-        if (usb_hosts)
-            usb_hosts = xhci_poll();
-        if (poll_keyboard)
-            keyboard_poll();
+        int polling = keyboard_poll_sources();
         keyboard_process();
+        kvim_poll();
         uint64_t tick = timer_ticks;
         render_terminal();
 
         // Close the gap where IRQ1 could enqueue input just
         // before halt.
         __asm__ volatile("cli" ::: "memory");
-        if (!usb_hosts && !poll_keyboard &&
-            !keyboard_pending() && timer_ticks == tick)
+        if (!polling && !keyboard_pending() &&
+            timer_ticks == tick)
             __asm__ volatile("sti; hlt" ::: "memory");
         else
             __asm__ volatile("sti; pause" ::: "memory");

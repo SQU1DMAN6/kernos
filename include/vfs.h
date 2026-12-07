@@ -1,8 +1,12 @@
-#ifndef FS_H
-#define FS_H
+#ifndef KERNOS_VFS_H
+#define KERNOS_VFS_H
 
-#define FS_MAX_NAME 128
+#include <stddef.h>
+#include <stdint.h>
+
+#define FS_MAX_NAME 256
 #define FS_MAX_PATH 512
+#define VFS_RAM UINT32_MAX
 
 typedef enum
 {
@@ -10,34 +14,88 @@ typedef enum
     FS_DIRECTORY
 } fs_type_t;
 
-typedef struct fs_node
+typedef struct
 {
     char name[FS_MAX_NAME];
-
+    uint64_t size;
     fs_type_t type;
+    int readonly;
+} fs_info_t;
 
-    char *data;
-    unsigned int size;
+// Per-descriptor position for backends that follow a block
+// chain.
+typedef struct
+{
+    uint64_t generation, length;
+    uint32_t block, index;
+} fs_read_cursor_t;
 
-    unsigned int permissions;
+enum
+{
+    VFS_READ = 1,
+    VFS_WRITE = 2,
+    VFS_CREATE = 4,
+    VFS_TRUNCATE = 8,
+    VFS_APPEND = 16,
+    VFS_EXCLUSIVE = 32
+};
 
-    struct fs_node *parent;
-    struct fs_node *children;
+// Backends receive a canonical volume-local path beginning
+// with '/'. Directory enumeration returns 1 for an entry or
+// 0 at the end.
+typedef struct
+{
+    int (*stat)(void *, const char *, fs_info_t *);
+    int (*readdir)(void *,
+                   const char *,
+                   uint64_t *,
+                   fs_info_t *);
+    int (*create)(void *, const char *, fs_type_t);
+    int (*remove)(void *, const char *, fs_type_t);
+    int (*rename)(void *, const char *, const char *);
+    int (*truncate)(void *, const char *);
+    int64_t (*read)(void *,
+                    const char *,
+                    uint64_t,
+                    void *,
+                    size_t,
+                    fs_read_cursor_t *);
+    int64_t (*write)(void *,
+                     const char *,
+                     uint64_t,
+                     const void *,
+                     size_t);
+    int (*sync)(void *);
+    void (*release)(void *);
+} fs_ops_t;
 
-    struct fs_node *next;
-} fs_node_t;
-
-void fs_init (void);
-
-int fs_create (const char *path);
-int fs_mkdir (const char *path);
-int fs_write (const char *path, const char *data);
-char *fs_read (const char *path);
-int fs_remove (const char *path);
-int fs_move (const char *src, const char *dst);
-int fs_copy (const char *src, const char *dst);
-
-void fs_list (void);
-void fs_list_path (const char *path);
+int vfs_init (void);
+int vfs_mount (uint32_t volume,
+               const fs_ops_t *ops,
+               void *context,
+               int readonly);
+int vfs_unmount (uint32_t volume);
+int vfs_sync (void);
+int vfs_sync_path (const char *path);
+int vfs_volume (const char *canonical, uint32_t *volume);
+int vfs_resolve (const char *cwd,
+                 const char *path,
+                 char out[FS_MAX_PATH]);
+int vfs_realpath (const char *canonical,
+                  char out[FS_MAX_PATH]);
+void fs_parent (const char *path,
+                char parent[FS_MAX_PATH],
+                const char **name);
+int vfs_stat (const char *path, fs_info_t *info);
+int vfs_readdir (const char *path,
+                 uint64_t *cookie,
+                 fs_info_t *info);
+int vfs_create (const char *path, fs_type_t type);
+int vfs_remove (const char *path, fs_type_t type);
+int vfs_rename (const char *from, const char *to);
+int vfs_open (const char *path, unsigned flags);
+int64_t vfs_read (int fd, void *buffer, size_t size);
+int64_t vfs_write (int fd, const void *buffer, size_t size);
+int vfs_close (int fd);
 
 #endif

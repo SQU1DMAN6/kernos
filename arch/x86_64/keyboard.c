@@ -4,7 +4,9 @@
 #include "../../include/keyboard_map.h"
 #include "../../include/shell.h"
 #include "../../include/string.h"
+#include "../../include/system.h"
 #include "../../include/terminal.h"
+#include "../../include/xhci.h"
 #include <cpuid.h>
 
 #define DATA_PORT 0x60
@@ -23,7 +25,7 @@ typedef struct
 
 typedef struct
 {
-    uint8_t code, extended, shifted;
+    uint8_t code, extended, shifted, control;
 } key_event_t;
 
 static scan_byte_t queue[QUEUE_CAPACITY];
@@ -34,7 +36,9 @@ static uint64_t drops, handled_drops;
 static keyboard_stats_t stats;
 static int has_tsc;
 
-static unsigned shifts;
+static unsigned shifts, controls;
+static unsigned polled_usb;
+static int polled_legacy, checking_cancel, cancelled;
 static unsigned pause_bytes;
 static int caps_lock, caps_down, extended, redraw_pending;
 
@@ -185,7 +189,7 @@ int keyboard_pending (
                handled_drops;
 }
 
-static int apply_key (
+static unsigned key_value (
     uint8_t code, int is_extended, int shifted
 )
 {
@@ -194,72 +198,139 @@ static int apply_key (
         switch (code)
         {
         case 0x4B:
-            if (input_cursor)
-                input_cursor--;
-            return 1;
+            return TERM_KEY_LEFT;
         case 0x4D:
-            if (input_cursor < input_length)
-                input_cursor++;
-            return 1;
+            return TERM_KEY_RIGHT;
         case 0x48:
-            return shell_history_move(-1);
+            return TERM_KEY_UP;
         case 0x50:
-            return shell_history_move(1);
+            return TERM_KEY_DOWN;
         case 0x47:
-            input_cursor = 0;
-            return 1;
+            return TERM_KEY_HOME;
         case 0x4F:
-            input_cursor = input_length;
-            return 1;
+            return TERM_KEY_END;
         case 0x53:
-            term_del();
-            return 1;
-        case 0x1C: // Keypad Enter
-            break;
+            return TERM_KEY_DELETE;
+        case 0x49:
+            return TERM_KEY_PAGE_UP;
+        case 0x51:
+            return TERM_KEY_PAGE_DOWN;
+        case 0x1C:
+            return '\n';
         default:
             return 0;
         }
     }
-
-    if (code == 0x3A)
+    switch (code)
     {
-        caps_lock = !caps_lock;
-        return 0;
+    case 0x01:
+        return 27;
+    case 0x0E:
+        return '\b';
+    case 0x0F:
+        return '\t';
+    case 0x1C:
+        return '\n';
     }
-
-    if (code == 0x1C)
-    {
-        execute_command();
-        return 0;
-    }
-
-    if (code == 0x0E)
-    {
-        term_backspace();
-        return 1;
-    }
-
-    char character = shifted ? keyboard_shift_map[code]
-                             : keyboard_map[code];
+    unsigned char character = shifted
+                                  ? keyboard_shift_map[code]
+                                  : keyboard_map[code];
     if (caps_lock && character >= 'a' && character <= 'z')
         character -= 'a' - 'A';
     else if (caps_lock && character >= 'A' &&
              character <= 'Z')
         character += 'a' - 'A';
+    return character;
+}
 
-    if (!character || input_length == INPUT_BUFFER_SIZE - 1)
+static int apply_key (
+    uint8_t code, int is_extended, int shifted, int control
+)
+{
+    if (!is_extended && code == 0x3A)
+    {
+        caps_lock = !caps_lock;
         return 0;
+    }
 
+    unsigned key = key_value(code, is_extended, shifted);
+    if (checking_cancel)
+    {
+        cancelled |= key == 27;
+        return 0;
+    }
+    if (terminal_capture_key(control ? 0 : key))
+        return 0;
+    if (key == 27)
+    {
+        sys_terminal_scroll(0);
+        return 0;
+    }
+
+    switch (key)
+    {
+    case TERM_KEY_LEFT:
+        if (input_cursor)
+            input_cursor--;
+        return 1;
+    case TERM_KEY_RIGHT:
+        if (input_cursor < input_length)
+            input_cursor++;
+        return 1;
+    case TERM_KEY_UP:
+        if (shifted)
+        {
+            terminal_state_t display;
+            int lines = 1;
+            if (control &&
+                !sys_terminal_get_state(&display))
+                lines = display.rows;
+            sys_terminal_scroll(lines);
+            return 0;
+        }
+        return shell_history_move(-1);
+    case TERM_KEY_DOWN:
+        if (shifted)
+        {
+            terminal_state_t display;
+            int lines = 1;
+            if (control &&
+                !sys_terminal_get_state(&display))
+                lines = display.rows;
+            sys_terminal_scroll(-lines);
+            return 0;
+        }
+        return shell_history_move(1);
+    case TERM_KEY_HOME:
+        input_cursor = 0;
+        return 1;
+    case TERM_KEY_END:
+        input_cursor = input_length;
+        return 1;
+    case TERM_KEY_DELETE:
+        term_del();
+        return 1;
+    case '\n':
+        execute_command();
+        return 0;
+    case '\b':
+        term_backspace();
+        return 1;
+    }
+
+    if (!key || key > 255 ||
+        input_length == INPUT_BUFFER_SIZE - 1)
+        return 0;
     memmove(input_buffer + input_cursor + 1,
             input_buffer + input_cursor,
             input_length - input_cursor + 1);
-    input_buffer[input_cursor++] = character;
+    input_buffer[input_cursor++] = key;
     input_length++;
     return 1;
 }
 
 void keyboard_key_press (
-    uint8_t code, int is_extended, int shifted
+    uint8_t code, int is_extended, int shifted, int control
 )
 {
     if (code >= 128)
@@ -269,8 +340,8 @@ void keyboard_key_press (
         stats.dropped++;
         return;
     }
-    key_events[key_head++ % QUEUE_CAPACITY] =
-        (key_event_t){code, is_extended != 0, shifted != 0};
+    key_events[key_head++ % QUEUE_CAPACITY] = (key_event_t){
+        code, is_extended != 0, shifted != 0, control != 0};
 }
 
 static void handle_scan_byte (
@@ -298,6 +369,16 @@ static void handle_scan_byte (
     extended = 0;
     int released = (code & 0x80) != 0;
     code &= 0x7F;
+    if (code == 0x1D)
+    {
+        unsigned mask = is_extended ? 2 : 1;
+        if (released)
+            controls &= ~mask;
+        else
+            controls |= mask;
+        return;
+    }
+
     if (!is_extended && (code == 0x2A || code == 0x36))
     {
         unsigned mask = code == 0x2A ? 1 : 2;
@@ -311,13 +392,15 @@ static void handle_scan_byte (
     if (!is_extended && code == 0x3A)
     {
         if (!released && !caps_down)
-            keyboard_key_press(code, 0, shifts);
+            keyboard_key_press(code, 0, shifts, controls);
         caps_down = !released;
         return;
     }
 
     if (!released)
-        keyboard_key_press(code, is_extended, shifts);
+        keyboard_key_press(
+            code, is_extended, shifts, controls
+        );
 }
 
 void keyboard_process (
@@ -341,7 +424,7 @@ void keyboard_process (
                          write_index,
                          __ATOMIC_RELEASE);
         interrupts_restore(flags);
-        shifts = pause_bytes = 0;
+        shifts = controls = pause_bytes = 0;
         caps_down = extended = 0;
     }
 
@@ -369,14 +452,46 @@ void keyboard_process (
     {
         key_event_t key =
             key_events[key_tail++ % QUEUE_CAPACITY];
-        redraw_pending |=
-            apply_key(key.code, key.extended, key.shifted);
+        redraw_pending |= apply_key(
+            key.code, key.extended, key.shifted, key.control
+        );
     }
     if (redraw_pending)
     {
         redraw_pending = 0;
         redraw_input_line();
     }
+}
+
+void keyboard_set_polling (
+    int legacy, unsigned usb_hosts
+)
+{
+    polled_legacy = legacy;
+    polled_usb = usb_hosts;
+}
+
+int keyboard_poll_sources (
+    void
+)
+{
+    if (polled_usb)
+        polled_usb = xhci_poll();
+    if (polled_legacy)
+        keyboard_poll();
+    return polled_legacy || polled_usb;
+}
+
+int keyboard_check_cancel (
+    void
+)
+{
+    checking_cancel = 1;
+    cancelled = 0;
+    keyboard_poll_sources();
+    keyboard_process();
+    checking_cancel = 0;
+    return cancelled;
 }
 
 keyboard_stats_t keyboard_stats (

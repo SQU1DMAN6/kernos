@@ -6,3 +6,4 @@ kernos.iso
 /build/
 /compile_commands.json
 /tests/
+/.cache/

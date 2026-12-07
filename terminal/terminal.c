@@ -1,117 +1,252 @@
 #include "../include/terminal.h"
 #include "../include/graphics.h"
+#include "../include/kernos16x32.h"
 #include "../include/kernos8x16.h"
+#include "../include/paging.h"
+#include "../include/pmm.h"
+#include "../include/serial.h"
+#include "../include/status.h"
 #include "../include/string.h"
 #include "../include/timer.h"
 
-#define TERM_W 128
-#define TERM_H 80
-#define PROMPT_WIDTH 3
+#define TERM_W 512
+#define VIEW_ROWS 256
+
+#define HISTORY_PREFERRED 32768
+#define HISTORY_MINIMUM 1024
+#define HISTORY_RESERVE 256
+#define CONTINUATION 3
+#define KEY_QUEUE 256
 
 typedef struct
 {
-    unsigned x, y;
+    unsigned x;
+    uint64_t line;
 } position_t;
 
 char input_buffer[INPUT_BUFFER_SIZE];
-unsigned input_length;
-unsigned input_cursor;
+unsigned input_length, input_cursor;
 
-static char cells[TERM_H][TERM_W];
-static char painted[TERM_H][TERM_W];
-static uint8_t dirty[TERM_H];
-static unsigned columns, rows;
+static char history_reserve[HISTORY_RESERVE * TERM_W];
+static char *history = history_reserve;
+static unsigned history_capacity = HISTORY_RESERVE;
+static unsigned history_width;
+static char painted[VIEW_ROWS][TERM_W];
+static char alternate[VIEW_ROWS][TERM_W];
+static char prompt[FS_MAX_PATH + 4];
+static unsigned columns, rows, font_width, prompt_length;
+static terminal_font_t font;
+static uint64_t oldest, last, view_top;
 static position_t cursor, painted_cursor;
-static int painted_cursor_visible;
-static unsigned prompt_row, editor_rows;
 static uint64_t drawn_cells;
+static unsigned key_head, key_tail;
+static uint16_t alternate_keys[KEY_QUEUE];
+static terminal_cursor_t alternate_cursor;
+static int alternate_active, alternate_caret;
+static int following = 1, redraw = 1, editor, line_ready,
+           painted_cursor_visible, clear_pending;
 
-static void set_cell (
-    unsigned x, unsigned y, char c
+static uint64_t latest_line (void);
+static position_t caret (void);
+
+static char *history_line (
+    uint64_t line
 )
 {
-    if (cells[y][x] != c)
+    return history +
+           (line % history_capacity) * history_width;
+}
+
+static int allocate_history (
+    unsigned capacity
+)
+{
+    if (!history_width ||
+        history_width >
+            (SIZE_MAX - (PAGE_SIZE - 1)) / capacity)
+        return 0;
+    size_t bytes = (size_t)capacity * history_width;
+    size_t pages = (bytes + PAGE_SIZE - 1) / PAGE_SIZE;
+    uint64_t address =
+        pmm_alloc(pages, BOOT_IDENTITY_LIMIT);
+    if (!address)
+        return 0;
+    char *expanded = (char *)(uintptr_t)address;
+    for (uint64_t line = oldest; line <= last; line++)
+        memcpy(expanded + (line % capacity) * history_width,
+               history_line(line),
+               history_width);
+    history = expanded;
+    history_capacity = capacity;
+    return 1;
+}
+
+static void next_line (
+    void
+)
+{
+    cursor.x = 0;
+    cursor.line++;
+    if (cursor.line <= last)
+        return;
+    last = cursor.line;
+    if (last - oldest >= history_capacity)
+        oldest = last - history_capacity + 1;
+    memset(history_line(last), 0, history_width);
+}
+
+static void put_char (
+    char c
+)
+{
+    if (c == '\n')
     {
-        cells[y][x] = c;
-        dirty[y] = 1;
+        next_line();
+        return;
     }
+    if (cursor.x >= columns)
+        next_line();
+    history_line(cursor.line)[cursor.x++] = c;
+}
+
+static void repaint (
+    void
+)
+{
+    clear_pending = redraw = 1;
+}
+
+int terminal_set_font (
+    terminal_font_t mode
+)
+{
+    if (mode != TERMINAL_FONT_8X16 &&
+        mode != TERMINAL_FONT_16X32)
+        return K_INVALID;
+    if (font == mode)
+        return 0;
+    if (alternate_active)
+        return K_BUSY;
+    unsigned width = mode == TERMINAL_FONT_16X32
+                         ? KERNOS_LARGE_FONT_WIDTH
+                         : KERNOS_FONT_WIDTH;
+    unsigned new_columns = graphics_width() / width;
+    unsigned new_rows = graphics_height() / mode;
+    if (new_columns <= CONTINUATION || !new_rows)
+        return K_UNSUPPORTED;
+
+    columns = new_columns > TERM_W ? TERM_W : new_columns;
+    rows = new_rows > VIEW_ROWS ? VIEW_ROWS : new_rows;
+    font_width = width;
+    font = mode;
+    repaint();
+    serial_write_string("[ TERM ] Glyph ");
+    serial_write_hex32(font_width);
+    serial_write_char('x');
+    serial_write_hex32(font);
+    serial_write_string(" cells ");
+    serial_write_hex32(columns);
+    serial_write_char('x');
+    serial_write_hex32(rows);
+    serial_write_char('\n');
+    return 0;
 }
 
 int terminal_init (
     void
 )
 {
-    columns = graphics_width() / KERNOS_FONT_WIDTH;
-    rows = graphics_height() / KERNOS_FONT_HEIGHT;
-    if (columns <= PROMPT_WIDTH || !rows)
+    if (terminal_set_font(TERMINAL_FONT_8X16) < 0)
         return 0;
-    if (columns > TERM_W)
-        columns = TERM_W;
-    if (rows > TERM_H)
-        rows = TERM_H;
-    clear_screen();
+    // The compact font has the most columns of the two
+    // modes.
+    history_width = columns;
+    memset(history_line(0), 0, history_width);
     return 1;
 }
 
-static void scroll_terminal (
+void terminal_expand_history (
     void
 )
 {
-    memmove(cells[0],
-            cells[1],
-            (rows - 1) * sizeof(cells[0]));
-    memset(cells[rows - 1], 0, sizeof(cells[0]));
-    memset(dirty, 1, rows);
-    if (prompt_row)
-        prompt_row--;
+    if (!allocate_history(HISTORY_PREFERRED))
+        allocate_history(HISTORY_MINIMUM);
+    serial_write_string("[ TERM ] History lines ");
+    serial_write_hex32(history_capacity);
+    serial_write_string(" stride ");
+    serial_write_hex32(history_width);
+    serial_write_char('\n');
+}
+
+int64_t terminal_write (
+    const void *bytes, size_t size
+)
+{
+    if ((!bytes && size) || size > INT64_MAX)
+        return K_INVALID;
+    if (!size)
+        return 0;
+    size_t length = size;
+    const char *text = bytes;
+    while (size)
+    {
+        if (*text == '\n')
+        {
+            next_line();
+            text++;
+            size--;
+            continue;
+        }
+        if (cursor.x >= columns)
+            next_line();
+        char *dest = history_line(cursor.line) + cursor.x;
+        size_t limit = columns - cursor.x;
+        if (limit > size)
+            limit = size;
+        size_t count = 0;
+        while (count < limit && text[count] != '\n')
+        {
+            dest[count] = text[count];
+            count++;
+        }
+        cursor.x += count;
+        text += count;
+        size -= count;
+    }
+    if (editor && cursor.x)
+        next_line(); // Keep asynchronous output above the
+                     // prompt.
+    redraw = 1;
+    return length;
+}
+
+void kprint (
+    const char *text
+)
+{
+    sys_terminal_write(text, strlen(text));
 }
 
 void kprintln (
     void
 )
 {
-    cursor.x = 0;
-    if (cursor.y + 1 < rows)
-        cursor.y++;
-    else
-        scroll_terminal();
-}
-
-void term_put_char (
-    char c
-)
-{
-    if (c == '\n')
-    {
-        kprintln();
-        return;
-    }
-    if (cursor.x == columns)
-        kprintln();
-    set_cell(cursor.x++, cursor.y, c);
-}
-
-void kprint (
-    const char *str
-)
-{
-    while (*str)
-        term_put_char(*str++);
+    sys_terminal_write("\n", 1);
 }
 
 void kprint_uint (
     uint64_t value
 )
 {
-    char buffer[20];
-    unsigned length = 0;
+    char number[20];
+    unsigned offset = sizeof(number);
     do
     {
-        buffer[length++] = '0' + value % 10;
+        number[--offset] = '0' + value % 10;
         value /= 10;
     } while (value);
-    while (length)
-        term_put_char(buffer[--length]);
+    sys_terminal_write(number + offset,
+                       sizeof(number) - offset);
 }
 
 void kprint_hex (
@@ -119,81 +254,308 @@ void kprint_hex (
 )
 {
     static const char hex[] = "0123456789abcdef";
-    for (unsigned i = digits; i > 0; i--)
-        term_put_char(hex[(value >> ((i - 1) * 4)) & 0xF]);
+    char number[16];
+    if (digits > sizeof(number))
+        digits = sizeof(number);
+    for (unsigned i = 0; i < digits; i++)
+        number[digits - i - 1] =
+            hex[(value >> (i * 4)) & 15];
+    sys_terminal_write(number, digits);
 }
 
 void clear_screen (
     void
 )
 {
-    graphics_fill(0);
-    memset(cells, 0, sizeof(cells));
-    memset(painted, 0, sizeof(painted));
-    memset(dirty, 0, sizeof(dirty));
-    cursor = (position_t){0, 0};
-    painted_cursor_visible = 0;
+    memset(history_line(0), 0, history_width);
+    oldest = last = view_top = 0;
+    cursor = (position_t){0};
+    following = 1;
+    repaint();
+}
+
+static uint64_t latest_top (
+    void
+)
+{
+    uint64_t end = latest_line();
+    uint64_t top = end + 1 > rows ? end + 1 - rows : 0;
+    return top < oldest ? oldest : top;
+}
+
+static uint64_t viewport (
+    void
+)
+{
+    uint64_t top = latest_top();
+    if (!following)
+    {
+        if (view_top < oldest)
+            view_top = oldest;
+        if (view_top > top)
+            view_top = top;
+        return view_top;
+    }
+    position_t caret_pos = caret();
+    return editor && caret_pos.line < top ? caret_pos.line
+                                          : top;
+}
+
+void terminal_scroll (
+    int amount
+)
+{
+    uint64_t top = viewport();
+    uint64_t bottom = latest_top();
+    if (amount > 0)
+    {
+        unsigned shift = amount;
+        view_top =
+            shift > top - oldest ? oldest : top - shift;
+        following = view_top == bottom;
+    }
+    else if (amount < 0)
+    {
+        uint64_t shift = -(int64_t)amount;
+        view_top =
+            shift > bottom - top ? bottom : top + shift;
+        following = view_top == bottom;
+    }
+    else
+        following = 1;
+    redraw = 1;
+}
+
+int terminal_get_state (
+    terminal_state_t *state
+)
+{
+    if (!state)
+        return K_INVALID;
+    *state = (terminal_state_t){columns,
+                                rows,
+                                last - oldest + 1,
+                                latest_top() - viewport()};
+    return 0;
+}
+
+int terminal_alternate (
+    int enabled
+)
+{
+    if (enabled && alternate_active)
+        return K_BUSY;
+    if (enabled)
+        memset(alternate, 0, sizeof(alternate));
+    alternate_active = enabled;
+    alternate_caret = 0;
+    key_head = key_tail = 0;
+    redraw = 1;
+    return 0;
+}
+
+int terminal_present (
+    const char *cells,
+    size_t count,
+    const terminal_cursor_t *at
+)
+{
+    if (!alternate_active)
+        return K_INVALID;
+    if (!cells || count != (size_t)rows * columns ||
+        (at && (at->column >= columns || at->row >= rows)))
+        return K_RANGE;
+    for (unsigned row = 0; row < rows; row++)
+        memcpy(alternate[row],
+               cells + row * columns,
+               columns);
+    alternate_caret = at != 0;
+    if (at)
+        alternate_cursor = *at;
+    redraw = 1;
+    return 0;
+}
+
+int terminal_capture_key (
+    unsigned key
+)
+{
+    if (!alternate_active)
+        return 0;
+    if (key && key_head - key_tail < KEY_QUEUE)
+        alternate_keys[key_head++ % KEY_QUEUE] = key;
+    return 1;
+}
+
+int terminal_read_key (
+    void
+)
+{
+    if (!alternate_active || key_head == key_tail)
+        return K_AGAIN;
+    return alternate_keys[key_tail++ % KEY_QUEUE];
+}
+
+static position_t input_position (
+    unsigned index
+)
+{
+    unsigned line = prompt_length / columns;
+    unsigned x = prompt_length % columns;
+    unsigned capacity = columns - x;
+    if (index >= capacity)
+    {
+        index -= capacity;
+        capacity = columns - CONTINUATION;
+        return (position_t){CONTINUATION + index % capacity,
+                            cursor.line + line + 1 +
+                                index / capacity};
+    }
+    return (position_t){x + index, cursor.line + line};
+}
+
+static position_t caret (
+    void
+)
+{
+    return editor ? input_position(input_cursor) : cursor;
+}
+
+static uint64_t latest_line (
+    void
+)
+{
+    return editor ? input_position(input_length).line
+                  : last;
+}
+
+static char editor_cell (
+    uint64_t anchor, uint64_t line, unsigned x
+)
+{
+    uint64_t row = line - anchor;
+    uint64_t text = row * columns + x;
+    if (text < prompt_length)
+        return prompt[text];
+
+    unsigned first_line = prompt_length / columns;
+    uint64_t index;
+    if (row == first_line)
+        index = text - prompt_length;
+    else
+    {
+        index = columns - prompt_length % columns +
+                (row - first_line - 1) *
+                    (columns - CONTINUATION);
+        if (index >= input_length)
+            return 0;
+        if (x < CONTINUATION)
+            return " > "[x];
+        index += x - CONTINUATION;
+    }
+    return index < input_length ? input_buffer[index] : 0;
+}
+
+static void draw (
+    unsigned x, unsigned y, unsigned char c, int underlined
+)
+{
+    const uint8_t *glyph = font == TERMINAL_FONT_16X32
+                               ? kernos_font16x32[c]
+                               : kernos_font8x16[c];
+    uint8_t copy[sizeof(kernos_font16x32[0])];
+    if (underlined)
+    {
+        unsigned stride = font_width / 8;
+        unsigned bytes = stride * font;
+        unsigned underline = stride * (font / 8);
+        memcpy(copy, glyph, bytes);
+        memset(copy + bytes - underline, 0xFF, underline);
+        glyph = copy;
+    }
+    graphics_blit_mono(x * font_width,
+                       y * font,
+                       glyph,
+                       font_width,
+                       font,
+                       0xFFFFFF,
+                       0);
+    drawn_cells++;
 }
 
 void render_terminal (
     void
 )
 {
-    if (!rows || columns <= PROMPT_WIDTH)
+    if (!rows || columns <= CONTINUATION)
         return;
-
+    uint64_t top = alternate_active ? 0 : viewport();
+    position_t shown =
+        alternate_active
+            ? (position_t){alternate_cursor.column,
+                           alternate_cursor.row}
+            : caret();
     int visible =
-        cursor.x < columns && timer_ticks % 50 < 25;
-    if (visible != painted_cursor_visible ||
-        (visible && (cursor.x != painted_cursor.x ||
-                     cursor.y != painted_cursor.y)))
+        (alternate_active ? alternate_caret : following) &&
+        shown.x < columns && shown.line >= top &&
+        shown.line - top < rows && timer_ticks % 50 < 25;
+    shown.line = visible ? shown.line - top : 0;
+    if (!redraw)
     {
-        if (painted_cursor_visible)
-            dirty[painted_cursor.y] = 1;
-        if (visible)
-            dirty[cursor.y] = 1;
-    }
-
-    for (unsigned y = 0; y < rows; y++)
-    {
-        if (!dirty[y])
-            continue;
-        dirty[y] = 0;
-        for (unsigned x = 0; x < columns; x++)
+        if (visible != painted_cursor_visible)
         {
-            int old_overlay = painted_cursor_visible &&
-                              x == painted_cursor.x &&
-                              y == painted_cursor.y;
-            int overlay =
-                visible && x == cursor.x && y == cursor.y;
-            unsigned char c = cells[y][x];
-            if (c == (unsigned char)painted[y][x] &&
-                overlay == old_overlay)
-                continue;
-
-            const uint8_t *glyph = kernos_font8x16[c];
-            uint8_t underlined[KERNOS_FONT_HEIGHT];
-            if (overlay)
-            {
-                memcpy(underlined,
-                       glyph,
-                       sizeof(underlined));
-                underlined[KERNOS_FONT_HEIGHT - 2] = 0xFF;
-                underlined[KERNOS_FONT_HEIGHT - 1] = 0xFF;
-                glyph = underlined;
-            }
-            graphics_blit_mono(x * KERNOS_FONT_WIDTH,
-                               y * KERNOS_FONT_HEIGHT,
-                               glyph,
-                               KERNOS_FONT_HEIGHT,
-                               0xFFFFFF,
-                               0);
-            painted[y][x] = c;
-            drawn_cells++;
+            position_t cell =
+                visible ? shown : painted_cursor;
+            draw(cell.x,
+                 cell.line,
+                 painted[cell.line][cell.x],
+                 visible);
         }
     }
+    else
+    {
+        redraw = 0;
+        if (clear_pending)
+        {
+            graphics_fill(0);
+            memset(painted, 0, sizeof(painted));
+            painted_cursor_visible = clear_pending = 0;
+        }
+        for (unsigned y = 0; y < rows; y++)
+        {
+            uint64_t line = top + y;
+            const char *cells = 0;
+            int overlay_row = !alternate_active && editor &&
+                              line >= cursor.line;
+            if (alternate_active)
+                cells = alternate[y];
+            else if (!overlay_row && line >= oldest &&
+                     line <= last)
+                cells = history_line(line);
 
-    painted_cursor = cursor;
+            for (unsigned x = 0; x < columns; x++)
+            {
+                int underline = visible && x == shown.x &&
+                                y == shown.line;
+                int old_underline =
+                    painted_cursor_visible &&
+                    x == painted_cursor.x &&
+                    y == painted_cursor.line;
+                unsigned char c =
+                    overlay_row
+                        ? editor_cell(cursor.line, line, x)
+                    : cells ? cells[x]
+                            : 0;
+                if (c != (unsigned char)painted[y][x] ||
+                    underline != old_underline)
+                {
+                    draw(x, y, c, underline);
+                    painted[y][x] = c;
+                }
+            }
+        }
+    }
+    painted_cursor = shown;
     painted_cursor_visible = visible;
 }
 
@@ -209,9 +571,11 @@ void terminal_panic (
 )
 {
     static int panicking;
-    if (panicking || !rows || columns <= PROMPT_WIDTH)
+    if (panicking || !rows || columns <= CONTINUATION)
         return;
     panicking = 1;
+    editor = 0;
+    alternate_active = 0;
     clear_screen();
     kprint("Kernos stopped on exception ");
     kprint_uint(vector);
@@ -220,15 +584,24 @@ void terminal_panic (
     render_terminal();
 }
 
-void shell_prompt (
-    void
+void terminal_prompt (
+    const char *text
 )
 {
     if (cursor.x)
-        kprintln();
-    prompt_row = cursor.y;
-    editor_rows = 0;
-    redraw_input_line();
+        next_line();
+    strcpy(prompt, text);
+    prompt_length = strlen(prompt);
+    editor = redraw = 1;
+}
+
+void terminal_edit (
+    const char *text
+)
+{
+    strcpy(input_buffer, text);
+    input_cursor = input_length = strlen(text);
+    redraw = 1;
 }
 
 void term_backspace (
@@ -258,69 +631,49 @@ void redraw_input_line (
     void
 )
 {
-    unsigned width = columns - PROMPT_WIDTH;
-    unsigned caret_row = input_cursor / width;
-    unsigned last_row = input_length / width;
-    while (prompt_row && prompt_row + last_row >= rows)
-        scroll_terminal();
-
-    // Very small modes can show a moving window into the
-    // input.
-    unsigned first =
-        caret_row >= rows ? caret_row - rows + 1 : 0;
-    unsigned new_rows = last_row - first + 1;
-    if (new_rows > rows - prompt_row)
-        new_rows = rows - prompt_row;
-
-    unsigned redraw_rows =
-        new_rows > editor_rows ? new_rows : editor_rows;
-    if (redraw_rows > rows - prompt_row)
-        redraw_rows = rows - prompt_row;
-
-    for (unsigned row = 0; row < redraw_rows; row++)
-    {
-        unsigned line = first + row;
-        const char *prompt = line == 0 ? "=> " : " > ";
-        for (unsigned x = 0; x < columns; x++)
-        {
-            char c = 0;
-            if (row < new_rows &&
-                (!line || line * width < input_length))
-            {
-                if (x < PROMPT_WIDTH)
-                    c = prompt[x];
-                else
-                {
-                    unsigned index =
-                        line * width + x - PROMPT_WIDTH;
-                    if (index < input_length)
-                        c = input_buffer[index];
-                }
-            }
-            set_cell(x, prompt_row + row, c);
-        }
-    }
-
-    editor_rows = new_rows;
-    cursor =
-        (position_t){PROMPT_WIDTH + input_cursor % width,
-                     prompt_row + caret_row - first};
+    redraw = 1;
 }
 
 void terminal_submit_input (
     void
 )
 {
-    input_cursor = input_length;
-    redraw_input_line();
+    if (!editor)
+        return;
 
-    // At an exact column boundary the insertion caret is on
-    // the following row, but the submitted command ends on
-    // the old row.
-    if (input_length && cursor.x == PROMPT_WIDTH &&
-        cursor.y > prompt_row)
+    // Commit the editor overlay into output history exactly
+    // once.
+    uint64_t base = cursor.line;
+    position_t final;
+    if (input_length)
+        final = input_position(input_length - 1);
+    else
+        final = (position_t){(prompt_length - 1) % columns,
+                             base + (prompt_length - 1) /
+                                        columns};
+    editor = 0;
+    for (uint64_t line = base; line <= final.line; line++)
     {
-        cursor.x = columns;
-        cursor.y--;
+        if (line != base)
+            next_line();
+        unsigned end =
+            line == final.line ? final.x + 1 : columns;
+        for (unsigned x = 0; x < end; x++)
+            put_char(editor_cell(base, line, x));
     }
+    line_ready = redraw = 1;
+}
+
+int64_t terminal_read (
+    char *out, size_t size
+)
+{
+    if (!out || size <= input_length)
+        return K_RANGE;
+    if (!line_ready)
+        return K_AGAIN;
+    memcpy(out, input_buffer, input_length);
+    out[input_length] = 0;
+    line_ready = 0;
+    return input_length;
 }

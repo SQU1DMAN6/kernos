@@ -16,9 +16,13 @@ void keyboard_irq (void);
 void keyboard_poll (void);
 void keyboard_key_press (uint8_t code,
                          int is_extended,
-                         int shifted);
+                         int shifted,
+                         int control);
 int keyboard_pending (void);
 void keyboard_process (void);
+void keyboard_set_polling (int legacy, unsigned usb_hosts);
+int keyboard_poll_sources (void);
+int keyboard_check_cancel (void);
 keyboard_stats_t keyboard_stats (void);
 
 #endif

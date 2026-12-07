@@ -1,13 +1,17 @@
 #include "../include/shell.h"
+#include "../include/file_display.h"
+#include "../include/file_ops.h"
 #include "../include/keyboard.h"
+#include "../include/kvim.h"
 #include "../include/memory.h"
 #include "../include/pci.h"
 #include "../include/pmm.h"
 #include "../include/power.h"
 #include "../include/selftest.h"
+#include "../include/status.h"
 #include "../include/string.h"
+#include "../include/system.h"
 #include "../include/terminal.h"
-#include "../include/vfs.h"
 #include "../include/xhci.h"
 
 static char command_history[COMMAND_HISTORY_SIZE]
@@ -15,84 +19,125 @@ static char command_history[COMMAND_HISTORY_SIZE]
 static uint64_t history_count, history_index;
 
 static int parse_arguments (
-    char *input, char *argv[]
+    char *line, char *args[]
 )
 {
-    int argc = 0;
-    int i = 0;
-
-    while (input[i])
+    int count = 0;
+    char *in = line, *out = line;
+    while (*in)
     {
-        while (input[i] == ' ')
-        {
-            i++;
-        }
-
-        if (!input[i])
-        {
+        while (*in == ' ' || *in == '\t')
+            in++;
+        if (!*in)
             break;
-        }
-
-        argv[argc++] = &input[i];
-
-        while (input[i] && input[i] != ' ')
+        if (count == MAX_ARGUMENTS)
+            return K_INVALID;
+        args[count++] = out;
+        char quote = 0;
+        while (*in &&
+               (quote || (*in != ' ' && *in != '\t')))
         {
-            i++;
+            char c = *in++;
+            if (c == quote)
+                quote = 0;
+            else if (!quote && (c == '"' || c == '\''))
+                quote = c;
+            else
+                *out++ = c;
         }
-
-        if (input[i])
-        {
-            input[i] = 0;
-            i++;
-        }
-
-        if (argc >= MAX_ARGUMENTS)
-        {
-            break;
-        }
+        if (quote)
+            return K_INVALID;
+        if (*in)
+            in++;
+        *out++ = 0;
     }
-
-    return argc;
+    return count;
 }
 
-static void join_arguments (
-    char *dest,
-    unsigned int max_len,
-    char *argv[],
-    int start,
-    int argc
+static void report (
+    int status
 )
 {
-    int pos = 0;
-
-    for (int i = start; i < argc; i++)
+    if (status < 0)
     {
-        int j = 0;
-
-        while (argv[i][j])
-        {
-            if (pos >= (int)(max_len - 1))
-            {
-                dest[pos] = 0;
-                return;
-            }
-
-            dest[pos++] = argv[i][j++];
-        }
-
-        if (i != argc - 1)
-        {
-            if (pos >= (int)(max_len - 1))
-            {
-                dest[pos] = 0;
-                return;
-            }
-
-            dest[pos++] = ' ';
-        }
+        kprint(sys_error(status));
+        kprintln();
     }
+}
 
-    dest[pos] = 0;
+static int list (
+    const char *path
+)
+{
+    uint64_t cookie = 0;
+    fs_info_t entry;
+    int status;
+    while ((status = sys_readdir(path, &cookie, &entry)) >
+           0)
+    {
+        kprint(entry.type == FS_DIRECTORY ? "[D] "
+                                          : "[*] ");
+        kprint(entry.name);
+        kprintln();
+    }
+    return status;
+}
+
+static int write_text (
+    const char *path,
+    unsigned flags,
+    char *args[],
+    int count
+)
+{
+    char text[INPUT_BUFFER_SIZE];
+    size_t length = 0;
+    for (int i = 0; i < count; i++)
+    {
+        if (i)
+            text[length++] = ' ';
+        size_t size = strlen(args[i]);
+        memcpy(text + length, args[i], size);
+        length += size;
+    }
+    int fd = sys_open(path, VFS_WRITE | VFS_CREATE | flags);
+    if (fd < 0)
+        return fd;
+    int64_t written = sys_write(fd, text, length);
+    int status = sys_close(fd);
+    return written < 0                  ? written
+           : written != (int64_t)length ? K_IO
+                                        : status;
+}
+
+static int file_command (
+    int argc, char *argv[]
+)
+{
+    int status = K_INVALID;
+    file_issue_t issue = {0};
+    if (strcmp(argv[0], "rm"))
+    {
+        if (argc == 2)
+            status = file_remove(argv[1], 0, &issue);
+        else if (argc == 3 && strcmp(argv[1], "-r"))
+            status = file_remove(argv[2], 1, &issue);
+    }
+    else if (strcmp(argv[0], "cp"))
+    {
+        if (argc == 3)
+            status = file_copy(argv[1], argv[2], 0, &issue);
+        else if (argc == 4 && strcmp(argv[1], "-r"))
+            status = file_copy(argv[2], argv[3], 1, &issue);
+    }
+    else if (argc == 3)
+        status = file_move(argv[1], argv[2], &issue);
+    if (issue.path[0])
+    {
+        kprint(issue.path);
+        kprintln();
+    }
+    return status;
 }
 
 static void list_pci (
@@ -124,17 +169,17 @@ static void list_pci (
     {
         const pci_device_t *device = pci_device_at(i);
         kprint_hex(device->segment, 4);
-        term_put_char(':');
+        kprint(":");
         kprint_hex(device->bus, 2);
-        term_put_char(':');
+        kprint(":");
         kprint_hex(device->slot, 2);
-        term_put_char('.');
+        kprint(".");
         kprint_hex(device->function, 1);
-        term_put_char(' ');
+        kprint(" ");
         kprint_hex(device->vendor, 4);
-        term_put_char(':');
+        kprint(":");
         kprint_hex(device->device, 4);
-        term_put_char(' ');
+        kprint(" ");
         kprint(pci_device_class(device));
         kprint(" (");
         kprint_hex(device->class_code, 2);
@@ -176,328 +221,415 @@ static void print_input_stats (
     kprintln();
 }
 
+static void print_memory (
+    const char *flag
+)
+{
+    if (!flag)
+    {
+        kprint("Total: ");
+        kprint_uint(heap_total());
+        kprint("\nUsed: ");
+        kprint_uint(heap_used());
+        kprint("\nFree: ");
+        kprint_uint(heap_free());
+    }
+    else if (strcmp(flag, "-total"))
+        kprint_uint(heap_total());
+    else if (strcmp(flag, "-used"))
+        kprint_uint(heap_used());
+    else if (strcmp(flag, "-free"))
+        kprint_uint(heap_free());
+    else if (strcmp(flag, "-frames"))
+    {
+        kprint("Free physical pages: ");
+        kprint_uint(pmm_available_pages());
+    }
+    else
+        kprint("Usage: memi -total|-used|-free|-frames");
+    kprintln();
+}
+
+static void print_guid (
+    const uint8_t *guid
+)
+{
+    static const unsigned order[] = {3,
+                                     2,
+                                     1,
+                                     0,
+                                     5,
+                                     4,
+                                     7,
+                                     6,
+                                     8,
+                                     9,
+                                     10,
+                                     11,
+                                     12,
+                                     13,
+                                     14,
+                                     15};
+    for (unsigned i = 0; i < 16; i++)
+    {
+        if (i == 4 || i == 6 || i == 8 || i == 10)
+            kprint("-");
+        kprint_hex(guid[order[i]], 2);
+    }
+}
+
+static int list_disks (
+    void
+)
+{
+    storage_info_t info;
+    size_t i = 0;
+    int status;
+    while ((status = sys_disk_list(i++, &info)) > 0)
+    {
+        if (info.kind == STORAGE_DISK)
+        {
+            kprint(info.transport == BLOCK_NVME ? "NVME"
+                                                : "SATA");
+            kprint_uint(info.disk);
+            kprint(" ");
+            kprint(info.model);
+            kprint("  ");
+            kprint_uint(info.sectors * info.sector_size /
+                        (1024 * 1024));
+            kprint(" MiB  ");
+            kprint(info.table_status == 0 ? "GPT"
+                   : info.table_status == K_UNSUPPORTED
+                       ? "Unsupported partition table"
+                       : sys_error(info.table_status));
+            if (info.transport == BLOCK_NVME)
+            {
+                kprint("  NSID ");
+                kprint_uint(info.namespace_id);
+            }
+            kprintln();
+            continue;
+        }
+        kprint_uint(info.number);
+        kprint(info.transport == BLOCK_NVME ? "  NVME"
+                                            : "  SATA");
+        kprint_uint(info.disk);
+        kprint("  ");
+        kprint(info.filesystem == STORAGE_FAT32
+                   ? "FAT32"
+                   : "Unsupported");
+        kprint("  ");
+        kprint_uint(info.sectors * info.sector_size /
+                    (1024 * 1024));
+        kprint(" MiB  ");
+        kprint(info.mode == STORAGE_RO   ? "Mounted RO"
+               : info.mode == STORAGE_RW ? "Mounted RW"
+                                         : "Unmounted");
+        kprint(info.writable ? " (RW available)\n"
+                             : " (RO)\n");
+        kprint("    GUID ");
+        print_guid(info.guid);
+        kprint("\n    Type ");
+        print_guid(info.type_guid);
+        kprintln();
+        kprint("    LBA ");
+        kprint_uint(info.start_lba);
+        kprint("-");
+        kprint_uint(info.end_lba);
+        kprint("  sector ");
+        kprint_uint(info.sector_size);
+        kprint(" bytes\n");
+    }
+    if (i == 1 && !status)
+        kprint("No storage devices found\n");
+    return status;
+}
+
+static int partition_number (
+    const char *text, unsigned *number
+)
+{
+    uint64_t n = 0;
+    if (!*text)
+        return K_PARTITION;
+    while (*text)
+    {
+        if (*text < '0' || *text > '9')
+            return K_PARTITION;
+        n = n * 10 + (*text++ - '0');
+        if (n >= VFS_RAM)
+            return K_PARTITION;
+    }
+    *number = n;
+    return 0;
+}
+
+static int change_mount (
+    int unmount, int argc, char *argv[]
+)
+{
+    int writable = 0;
+    const char *target = argc == 2 ? argv[1] : 0;
+    if (!unmount && argc == 3 &&
+        (strcmp(argv[1], "-rw") || strcmp(argv[1], "-ro")))
+    {
+        writable = strcmp(argv[1], "-rw");
+        target = argv[2];
+    }
+    if (!target)
+        return K_INVALID;
+    if (unmount && strcmp(target, "RAM"))
+        return K_READONLY;
+    unsigned number;
+    int status = partition_number(target, &number);
+    if (status < 0)
+        return status;
+    status = unmount ? sys_umount(number)
+                     : sys_mount(number, writable);
+    if (!status)
+    {
+        kprint(unmount ? "Unmounted " : "Mounted ");
+        kprint_uint(number);
+        kprint(unmount    ? ":/\n"
+               : writable ? ":/ read/write\n"
+                          : ":/ read-only\n");
+    }
+    return status;
+}
+
+static int run (
+    int argc, char *argv[]
+)
+{
+    const char *cmd = argv[0];
+    if (strcmp(cmd, "setfont"))
+    {
+        if (argc == 2 && strcmp(argv[1], "kernos8x16"))
+            return sys_terminal_set_font(
+                TERMINAL_FONT_8X16
+            );
+        if (argc == 2 && strcmp(argv[1], "kernos16x32"))
+            return sys_terminal_set_font(
+                TERMINAL_FONT_16X32
+            );
+        kprint("Usage: setfont kernos8x16|kernos16x32\n");
+        return 0;
+    }
+    if (strcmp(cmd, "mount") || strcmp(cmd, "umount"))
+        return change_mount(strcmp(cmd, "umount"),
+                            argc,
+                            argv);
+    if (strcmp(cmd, "kvim") && argc == 2)
+        return kvim_start(argv[1]);
+    if (strcmp(cmd, "lsdisk") && argc == 1)
+        return list_disks();
+    if (strcmp(cmd, "ls") && argc <= 2)
+        return list(argc == 2 ? argv[1] : ".");
+    if (strcmp(cmd, "cd") && argc == 2)
+        return sys_chdir(argv[1]);
+    if (strcmp(cmd, "pwd") && argc == 1)
+    {
+        char path[FS_MAX_PATH];
+        int status = sys_pwd(path, sizeof(path));
+        if (!status)
+        {
+            kprint(path);
+            kprintln();
+        }
+        return status;
+    }
+    if ((strcmp(cmd, "new") || strcmp(cmd, "create")) &&
+        argc == 2)
+        return sys_create(argv[1]);
+    if ((strcmp(cmd, "mkd") || strcmp(cmd, "mkdir")) &&
+        argc == 2)
+        return sys_mkdir(argv[1]);
+    if (strcmp(cmd, "rmdir") && argc == 2)
+        return sys_rmdir(argv[1]);
+    if (strcmp(cmd, "rm") || strcmp(cmd, "cp") ||
+        strcmp(cmd, "mv"))
+        return file_command(argc, argv);
+    if (strcmp(cmd, "delete") && argc == 2)
+        return sys_delete(argv[1]);
+    if (strcmp(cmd, "rename") && argc == 3)
+        return sys_rename(argv[1], argv[2]);
+    if (strcmp(cmd, "stat") && argc == 2)
+    {
+        fs_info_t entry;
+        int status = sys_stat(argv[1], &entry);
+        if (!status)
+        {
+            kprint(entry.type == FS_DIRECTORY ? "Directory"
+                                              : "File");
+            kprint("  ");
+            kprint_uint(entry.size);
+            kprint(entry.readonly ? " bytes  Read-only\n"
+                                  : " bytes  Read/write\n");
+        }
+        return status;
+    }
+    if ((strcmp(cmd, "write") || strcmp(cmd, "append")) &&
+        argc >= 3)
+        return write_text(argv[1],
+                          strcmp(cmd, "append")
+                              ? VFS_APPEND
+                              : VFS_TRUNCATE,
+                          argv + 2,
+                          argc - 2);
+    if (strcmp(cmd, "cat") && argc == 2)
+        return file_cat(argv[1]);
+    if (strcmp(cmd, "bd"))
+        return file_dump(argc, argv);
+    if (strcmp(cmd, "echo"))
+    {
+        for (int i = 1; i < argc; i++)
+        {
+            if (i > 1)
+                kprint(" ");
+            kprint(argv[i]);
+        }
+        kprintln();
+        return 0;
+    }
+    if (strcmp(cmd, "poweroff") && argc == 1)
+        poweroff();
+    if (strcmp(cmd, "reboot") && argc == 1)
+    {
+        int status = sys_sync();
+        if (status < 0)
+            return status;
+        reboot();
+        return 0;
+    }
+    if (strcmp(cmd, "clear") && argc == 1)
+        sys_terminal_clear();
+    else if (strcmp(cmd, "memi") && argc <= 2)
+        print_memory(argc == 2 ? argv[1] : 0);
+    else if (strcmp(cmd, "pci") && argc <= 2)
+        list_pci(argc == 2 ? argv[1] : 0);
+    else if (strcmp(cmd, "input") && argc == 1)
+        print_input_stats();
+    else if (strcmp(cmd, "selftest") && argc == 1)
+        kprint(kernel_selftest()
+                   ? "Kernel self-test passed\n"
+                   : "Kernel self-test failed\n");
+    else if (strcmp(cmd, "help") && argc == 1)
+        kprint("Disk Operations:\n"
+               "    lsdisk\n"
+               "    mount [-ro|-rw] <number>\n"
+               "    umount <number>\n\n"
+               "Directory Navigation:\n"
+               "    ls <path>\n"
+               "    cd <path>\n"
+               "    pwd\n"
+               "    stat <path>\n\n"
+               "File Operations:\n"
+               "    new <path>\n"
+               "    kvim <path>\n"
+               "    mkdir <path>\n"
+               "    rm [-r] <path>\n"
+               "    rmdir <path>\n"
+               "    mv <source> <destination>\n"
+               "    cp [-r] <source> <destination>\n"
+               "    write <path> <text>\n"
+               "    append <path> <text>\n"
+               "    cat <path>\n"
+               "    bd [-H|-B] [-1] [-3] <path>\n"
+               "System Operations:\n"
+               "    echo [text]\n"
+               "    clear\n"
+               "    setfont kernos8x16|kernos16x32\n"
+               "    memi\n"
+               "    pci\n"
+               "    input\n"
+               "    selftest\n"
+               "    reboot\n"
+               "    poweroff\n\n"
+               "Hold Down [Shift] and press arrow keys to "
+               "scroll terminal.\n"
+               "Use [Ctrl] while doing so to increase "
+               "scroll distance.\n");
+    // kprint(
+    //     "lsdisk  mount [-ro|-rw] number  umount "
+    //     "number\n"
+    //     "ls [path]  cd path  pwd  stat path\n"
+    //     "new path  mkdir path  rm path  rmdir path\n"
+    //     "write path text  append path text  cat path\n"
+    //     "mv source destination  cp source destination\n"
+    //     "echo  clear  memi  pci  input  selftest  "
+    //     "reboot\n"
+    // );
+    else
+    {
+        kprint("Unknown command or arguments: ");
+        kprint(cmd);
+        kprintln();
+    }
+    return 0;
+}
+
+void shell_prompt (
+    void
+)
+{
+    char cwd[FS_MAX_PATH], compact[FS_MAX_PATH + 4];
+    if (sys_pwd(cwd, sizeof(cwd)) < 0)
+        strcpy(cwd, "RAM:/");
+
+    const char *path = cwd;
+    char *out = compact;
+    // Use the abbreviated RAM label for non-root paths.
+    if (strncmp(path, "RAM:/", 5) && path[5])
+    {
+        *out++ = 'R';
+        path += 3;
+    }
+    while (*path && *path != '/')
+        *out++ = *path++;
+    if (*path)
+        *out++ = *path++;
+    while (*path)
+    {
+        const char *end = path;
+        while (*end && *end != '/')
+            end++;
+        if (!*end)
+        {
+            while (path < end)
+                *out++ = *path++;
+            break;
+        }
+        *out++ = *path;
+        *out++ = '/';
+        path = end + 1;
+    }
+    strcpy(out, " => ");
+    terminal_prompt(compact);
+}
+
 void execute_command (
     void
 )
 {
-    input_buffer[input_length] = 0;
+    char line[INPUT_BUFFER_SIZE];
     terminal_submit_input();
-
-    if (input_length > 0)
+    int64_t count = sys_terminal_read(line, sizeof(line));
+    if (count > 0)
     {
         strcpy(command_history[history_count %
                                COMMAND_HISTORY_SIZE],
-               input_buffer);
-
-        history_count++;
-        history_index = history_count;
+               line);
+        history_index = ++history_count;
     }
-
     kprintln();
-
-    char *argv[MAX_ARGUMENTS];
-
-    int argc = parse_arguments(input_buffer, argv);
-
-    if (argc == 0)
-        goto next_prompt;
-
-    if (strcmp(argv[0], "help"))
+    if (count > 0)
     {
-        kprint("Builtin commands:\n");
-        kprint("    help:   Show available commands\n");
-        kprint("    clear:  Clear the terminal\n");
-        kprint("    echo:   Print out text\n");
-        kprint("    reboot: Reboot the system\n");
-        kprint("    ls:     List files\n");
-        kprint("    new:    Create file\n");
-        kprint(
-            "    write:  Write text contents to a file\n"
-        );
-        kprint("    cat:    Read file\n");
-        kprint("    mkd:    Make directory\n");
-        kprint("    rm:     Remove file or directory\n");
-        kprint("    mv:     Move or rename\n");
-        kprint("    cp:     Copy file\n");
-        kprint("    memi:   Heap and physical memory "
-               "information\n");
-        kprint("    pci:    List PCI functions\n");
-        kprint("    input:  Show keyboard and rendering "
-               "counters\n");
-        kprint("    selftest: Check interrupts, paging and "
-               "allocation\n");
+        char *args[MAX_ARGUMENTS];
+        int argc = parse_arguments(line, args);
+        if (argc)
+            report(argc < 0 ? argc : run(argc, args));
     }
-    else if (strcmp(argv[0], "clear"))
-    {
-        clear_screen();
-    }
-    else if (strcmp(argv[0], "reboot"))
-    {
-        kprint("Rebooting...\n");
-        reboot();
-    }
-    else if (strcmp(argv[0], "ls"))
-    {
-        if (argc > 2)
-        {
-            kprint("Usage: ls <dir>\n");
-        }
-        else if (argc == 1)
-        {
-            fs_list();
-        }
-        else if (argc == 2)
-        {
-            fs_list_path(argv[1]);
-        }
-    }
-    // These are temporary hard-coded tests. Until argument
-    // parsing is a thing, just keep it this way for now.
-    else if (strcmp(argv[0], "new"))
-    {
-        if (argc < 2)
-        {
-            kprint("Usage: new <name>\n");
-        }
-        else if (fs_create(argv[1]))
-        {
-            kprint("[  OK  ] NEW ");
-            kprint(argv[1]);
-            kprintln();
-        }
-    }
-    else if (strcmp(argv[0], "mkd"))
-    {
-        if (argc < 2)
-        {
-            kprint("Usage: mkd <name>\n");
-        }
-        else if (fs_mkdir(argv[1]))
-        {
-            kprint("[  OK  ] MKD ");
-            kprint(argv[1]);
-            kprintln();
-        }
-        else
-        {
-            kprint("[FAILED] MKD ");
-            kprint(argv[1]);
-            kprintln();
-        }
-    }
-    else if (strcmp(argv[0], "write"))
-    {
-        if (argc < 3)
-        {
-            kprint("Usage: write <name> <content>\n");
-        }
-        else
-        {
-            char *content =
-                (char *)kmalloc(INPUT_BUFFER_SIZE);
-
-            if (!content)
-            {
-                kprint("Out of heap memory\n");
-                goto next_prompt;
-            }
-
-            join_arguments(
-                content, INPUT_BUFFER_SIZE, argv, 2, argc
-            );
-
-            if (fs_write(argv[1], content))
-            {
-                kprint("[  OK  ] WRITE ");
-                kprint(argv[1]);
-                kprintln();
-            }
-
-            kfree(content);
-        }
-    }
-    else if (strcmp(argv[0], "rm"))
-    {
-        if (argc < 2)
-        {
-            kprint("Usage: rm <path>\n");
-        }
-        else
-        {
-            for (int i = 1; i < argc; i++)
-            {
-                if (fs_remove(argv[i]))
-                {
-                    kprint("[  OK  ] RM ");
-                    kprint(argv[i]);
-                    kprintln();
-                }
-                else
-                {
-                    kprint("[FAILED] RM ");
-                    kprint(argv[i]);
-                    kprintln();
-                }
-            }
-        }
-    }
-    else if (strcmp(argv[0], "mv"))
-    {
-        if (argc != 3)
-        {
-            kprint("Usage: mv <src> <dst>\n");
-        }
-        else
-        {
-            if (fs_move(argv[1], argv[2]))
-            {
-                kprint("[  OK  ] MV ");
-                kprint(argv[1]);
-                kprint(" -> ");
-                kprint(argv[2]);
-                kprintln();
-            }
-            else
-            {
-                kprint("[FAILED] MV ");
-                kprint(argv[1]);
-                kprint(" -> ");
-                kprint(argv[2]);
-                kprintln();
-            }
-        }
-    }
-    else if (strcmp(argv[0], "cp"))
-    {
-        if (argc != 3)
-        {
-            kprint("Usage: cp <src> <dst>\n");
-        }
-        else
-        {
-            if (fs_copy(argv[1], argv[2]))
-            {
-                kprint("[  OK  ] CP ");
-                kprint(argv[1]);
-                kprint(" -> ");
-                kprint(argv[2]);
-                kprintln();
-            }
-            else
-            {
-                kprint("[FAILED] CP ");
-                kprint(argv[1]);
-                kprint(" -> ");
-                kprint(argv[2]);
-                kprintln();
-            }
-        }
-    }
-    else if (strcmp(argv[0], "memi"))
-    {
-        if (argc != 2 && argc != 1)
-        {
-            kprint(
-                "Usage: memi -total|-used|-free|-frames\n"
-            );
-        }
-        else if (argc == 1)
-        {
-            kprint("Total: ");
-            kprint_uint(heap_total());
-            kprint("\nUsed: ");
-            kprint_uint(heap_used());
-            kprint("\nFree: ");
-            kprint_uint(heap_free());
-            kprintln();
-        }
-        else if (strcmp(argv[1], "-total"))
-        {
-            kprint_uint(heap_total());
-            kprintln();
-        }
-        else if (strcmp(argv[1], "-used"))
-        {
-            kprint_uint(heap_used());
-            kprintln();
-        }
-        else if (strcmp(argv[1], "-free"))
-        {
-            kprint_uint(heap_free());
-            kprintln();
-        }
-        else if (strcmp(argv[1], "-frames"))
-        {
-            kprint("Free physical pages: ");
-            kprint_uint(pmm_available_pages());
-            kprintln();
-        }
-        else
-        {
-            kprint("Unknown flag: ");
-            kprint(argv[1]);
-            kprintln();
-        }
-    }
-    else if (strcmp(argv[0], "pci"))
-    {
-        if (argc <= 2)
-            list_pci(argc == 2 ? argv[1] : 0);
-        else
-            kprint("Usage: pci [start index]\n");
-    }
-    else if (strcmp(argv[0], "input"))
-    {
-        print_input_stats();
-    }
-    else if (strcmp(argv[0], "selftest"))
-    {
-        kprint(kernel_selftest()
-                   ? "Kernel self-test passed\n"
-                   : "Kernel self-test failed\n");
-    }
-    else if (strcmp(argv[0], "echo"))
-    {
-        for (int i = 1; i < argc; i++)
-        {
-            kprint(argv[i]);
-
-            if (i != argc - 1)
-            {
-                kprint(" ");
-            }
-        }
-
-        kprintln();
-    }
-    else if (strcmp(argv[0], "cat"))
-    {
-        if (argc != 2)
-        {
-            kprint("Usage: cat <path>\n");
-        }
-        else
-        {
-            char *data = fs_read(argv[1]);
-
-            if (data)
-            {
-                kprint(data);
-                kprintln();
-            }
-        }
-    }
-    else if (input_length != 0)
-    {
-        kprint("Unknown command: ");
-        kprint(argv[0]);
-        kprintln();
-    }
-
-next_prompt:
-    input_buffer[0] = 0;
-    input_length = 0;
-    input_cursor = 0;
+    terminal_edit("");
     shell_prompt();
 }
 
@@ -516,13 +648,11 @@ int shell_history_move (
     else
         return 0;
 
-    if (history_index == history_count)
-        input_buffer[0] = 0;
-    else
-        strcpy(input_buffer,
-               command_history[history_index %
-                               COMMAND_HISTORY_SIZE]);
-    input_length = strlen(input_buffer);
-    input_cursor = input_length;
+    terminal_edit(
+        history_index == history_count
+            ? ""
+            : command_history[history_index %
+                              COMMAND_HISTORY_SIZE]
+    );
     return 1;
 }

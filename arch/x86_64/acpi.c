@@ -1,4 +1,5 @@
 #include "../../include/acpi.h"
+#include "../../include/disk_endian.h"
 #include "../../include/paging.h"
 #include "../../include/string.h"
 
@@ -163,4 +164,18 @@ int acpi_has_legacy_keyboard (
 
     // IA-PC boot architecture flags (WHAT?!)
     return (bytes[109] & 2) != 0;
+}
+
+const acpi_table_t *acpi_dsdt (
+    const acpi_table_t *fadt
+)
+{
+    if (fadt->length < 44)
+        return 0;
+    const uint8_t *bytes = (const void *)fadt;
+    uint64_t address =
+        fadt->length >= 148 ? le64(bytes + 140) : 0;
+    if (!address)
+        address = le32(bytes + 40);
+    return read_table(address, "DSDT");
 }

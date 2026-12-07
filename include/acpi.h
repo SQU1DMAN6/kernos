@@ -19,6 +19,10 @@ typedef struct
 
 void acpi_init (const boot_info_t *boot);
 const acpi_table_t *acpi_find (const char signature[4]);
+const acpi_table_t *acpi_dsdt (const acpi_table_t *fadt);
 int acpi_has_legacy_keyboard (void);
+// Issues S5 and returns only if firmware leaves the CPU
+// running.
+const char *acpi_request_s5 (void);
 
 #endif

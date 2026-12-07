@@ -43,13 +43,14 @@ void graphics_blit_mono (
     uint32_t x,
     uint32_t y,
     const uint8_t *rows,
+    uint32_t bitmap_width,
     uint32_t row_count,
     uint32_t foreground,
     uint32_t background
 )
 {
-    if (!active || x > width || width - x < 8 ||
-        y >= height)
+    if (!active || !bitmap_width || x > width ||
+        bitmap_width > width - x || y >= height)
         return;
     if (row_count > height - y)
         row_count = height - y;
@@ -57,6 +58,7 @@ void graphics_blit_mono (
                       x,
                       y,
                       rows,
+                      bitmap_width,
                       row_count,
                       foreground,
                       background);

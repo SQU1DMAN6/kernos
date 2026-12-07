@@ -1,665 +1,265 @@
 #include "../include/memory.h"
+#include "../include/status.h"
 #include "../include/string.h"
-#include "../include/terminal.h"
 #include "../include/vfs.h"
-#include <stddef.h>
 
-static fs_node_t *ramfs_root = 0;
+typedef struct node
+{
+    fs_info_t info;
+    uint8_t *data;
+    size_t capacity;
+    struct node *parent, *children, *next;
+} node_t;
 
-static fs_node_t *alloc_node (
-    void
+static node_t root = {.info = {.type = FS_DIRECTORY}};
+
+static node_t *child (
+    node_t *dir, const char *name, size_t length
 )
 {
-    fs_node_t *n = (fs_node_t *)kmalloc(sizeof(fs_node_t));
+    for (node_t *n = dir->children; n; n = n->next)
+        if ((size_t)strlen(n->info.name) == length &&
+            strncmp(n->info.name, name, length))
+            return n;
+    return 0;
+}
+
+static int lookup (
+    const char *path, node_t **result
+)
+{
+    node_t *n = &root;
+    while (*path)
+    {
+        const char *start = ++path;
+        while (*path && *path != '/')
+            path++;
+        if (n->info.type != FS_DIRECTORY)
+            return K_NOTDIR;
+        if (path == start)
+            break;
+        n = child(n, start, path - start);
+        if (!n)
+            return K_NOENT;
+    }
+    *result = n;
+    return 0;
+}
+
+static int parent_for (
+    const char *path, node_t **parent, const char **name
+)
+{
+    char base[FS_MAX_PATH];
+    fs_parent(path, base, name);
+    int status = lookup(base, parent);
+    if (status < 0)
+        return status;
+    return (*parent)->info.type == FS_DIRECTORY ? 0
+                                                : K_NOTDIR;
+}
+
+static int ram_stat (
+    void *ctx, const char *path, fs_info_t *info
+)
+{
+    (void)ctx;
+    node_t *n;
+    int status = lookup(path, &n);
+    if (!status)
+        *info = n->info;
+    return status;
+}
+
+static int ram_readdir (
+    void *ctx,
+    const char *path,
+    uint64_t *cookie,
+    fs_info_t *info
+)
+{
+    (void)ctx;
+    node_t *dir;
+    int status = lookup(path, &dir);
+    if (status < 0)
+        return status;
+    if (dir->info.type != FS_DIRECTORY)
+        return K_NOTDIR;
+    node_t *n = dir->children;
+    for (uint64_t i = 0; n && i < *cookie; i++)
+        n = n->next;
     if (!n)
         return 0;
-
-    for (int i = 0; i < FS_MAX_NAME; i++)
-        n->name[i] = 0;
-
-    n->type = FS_FILE;
-    n->data = 0;
-    n->permissions = 0xFFFF;
-    n->parent = 0;
-    n->children = 0;
-    n->next = 0;
-
-    return n;
+    *info = n->info;
+    ++*cookie;
+    return 1;
 }
 
-static void copy_name (
-    char *dest, const char *src
+static int ram_create (
+    void *ctx, const char *path, fs_type_t type
 )
 {
-    unsigned int i = 0;
-
-    while (src[i])
-    {
-        dest[i] = src[i];
-        i++;
-    }
-
-    dest[i] = 0;
-}
-
-static fs_node_t *copy_node (
-    fs_node_t *node, fs_node_t *new_parent
-)
-{
-    fs_node_t *copy = alloc_node();
-    if (!copy)
-        return 0;
-
-    copy_name(copy->name, node->name);
-    copy->type = node->type;
-    copy->permissions = node->permissions;
-    copy->parent = new_parent;
-
-    copy->next = new_parent->children;
-    new_parent->children = copy;
-
-    if (node->type == FS_FILE && node->data)
-    {
-        unsigned int len = node->size;
-
-        copy->size = len;
-
-        copy->data = kmalloc(len + 1);
-        if (copy->data)
-        {
-            for (unsigned int i = 0; i < len; i++)
-            {
-                copy->data[i] = node->data[i];
-            }
-            copy->data[len] = 0;
-        }
-    }
-
-    fs_node_t *child = node->children;
-    copy->children = 0;
-
-    while (child)
-    {
-        copy_node(child, copy);
-        child = child->next;
-    }
-
-    return copy;
-}
-
-static int name_equals (
-    const char *a, const char *b
-)
-{
-    return strcmp(a, b);
-}
-
-static int path_is_ramfs (
-    const char *path
-)
-{
-    return path[0] == 'R' && path[1] == 'A' &&
-           path[2] == 'M' && path[3] == ':' &&
-           path[4] == '/';
-}
-
-static const char *strip_mount (
-    const char *path
-)
-{
-    return path + 5;
-}
-
-static fs_node_t *find_child (
-    fs_node_t *parent, const char *name
-)
-{
-    fs_node_t *current = parent->children;
-
-    while (current)
-    {
-        if (name_equals(current->name, name))
-        {
-            return current;
-        }
-
-        current = current->next;
-    }
-
+    (void)ctx;
+    node_t *parent;
+    const char *name;
+    int status = parent_for(path, &parent, &name);
+    if (status < 0)
+        return status;
+    if (child(parent, name, strlen(name)))
+        return K_EXISTS;
+    node_t *n = kmalloc(sizeof(*n));
+    if (!n)
+        return K_NOMEM;
+    *n = (node_t){.info.type = type,
+                  .parent = parent,
+                  .next = parent->children};
+    strcpy(n->info.name, name);
+    parent->children = n;
     return 0;
 }
 
-static int unlink_child (
-    fs_node_t *parent, fs_node_t *target
+static void unlink_node (
+    node_t *n
 )
 {
-    fs_node_t *current = parent->children;
-    fs_node_t *prev = 0;
+    node_t **link = &n->parent->children;
+    while (*link != n)
+        link = &(*link)->next;
+    *link = n->next;
+}
 
-    while (current)
-    {
-        if (current == target)
-        {
-            if (prev)
-            {
-                prev->next = current->next;
-            }
-            else
-            {
-                parent->children = current->next;
-            }
-            return 1;
-        }
-
-        prev = current;
-        current = current->next;
-    }
-
+static int ram_remove (
+    void *ctx, const char *path, fs_type_t type
+)
+{
+    (void)ctx;
+    node_t *n;
+    int status = lookup(path, &n);
+    if (status < 0)
+        return status;
+    if (n->info.type != type)
+        return type == FS_FILE ? K_ISDIR : K_NOTDIR;
+    if (n->children)
+        return K_NOTEMPTY;
+    unlink_node(n);
+    kfree(n->data);
+    kfree(n);
     return 0;
 }
 
-static fs_node_t *resolve_path (
-    const char *path
+static int ram_rename (
+    void *ctx, const char *from, const char *to
 )
 {
-    if (!path_is_ramfs(path))
-    {
-        return 0;
-    }
-
-    const char *subpath = strip_mount(path);
-
-    if (!subpath[0])
-    {
-        return ramfs_root;
-    }
-
-    fs_node_t *current = ramfs_root;
-
-    char segment[FS_MAX_NAME];
-    unsigned int seg_i = 0;
-
-    unsigned int i = 0;
-
-    while (1)
-    {
-        char c = subpath[i];
-
-        if (c == '/' || c == 0)
-        {
-            segment[seg_i] = 0;
-
-            current = find_child(current, segment);
-
-            if (!current)
-            {
-                return 0;
-            }
-
-            seg_i = 0;
-
-            if (c == 0)
-            {
-                return current;
-            }
-        }
-        else
-        {
-            segment[seg_i++] = c;
-        }
-
-        i++;
-    }
-}
-
-static int split_parent_path (
-    const char *path, char *parent_out, char *name_out
-)
-{
-    unsigned int len = 0;
-
-    while (path[len])
-    {
-        len++;
-    }
-
-    if (len <= 5)
-    {
-        return 0;
-    }
-
-    int last_slash = -1;
-
-    for (unsigned int i = 5; path[i]; i++)
-    {
-        if (path[i] == '/')
-        {
-            last_slash = i;
-        }
-    }
-
-    if (last_slash == -1)
-    {
-        copy_name(parent_out, "RAM:/");
-
-        copy_name(name_out, strip_mount(path));
-
-        return 1;
-    }
-
-    unsigned int i;
-
-    for (i = 0; i < (unsigned int)last_slash; i++)
-    {
-        parent_out[i] = path[i];
-    }
-
-    parent_out[i] = 0;
-
-    copy_name(name_out, path + last_slash + 1);
-
-    return 1;
-}
-
-void fs_init (
-    void
-)
-{
-    ramfs_root = (fs_node_t *)kmalloc(sizeof(fs_node_t));
-
-    ramfs_root->name[0] = 0;
-
-    ramfs_root->type = FS_DIRECTORY;
-
-    ramfs_root->data = 0;
-    ramfs_root->size = 0;
-
-    ramfs_root->permissions = 0xFFFF;
-
-    ramfs_root->parent = 0;
-    ramfs_root->children = 0;
-    ramfs_root->next = 0;
-}
-
-int fs_create (
-    const char *path
-)
-{
-    char parent_path[FS_MAX_PATH];
-    char name[FS_MAX_NAME];
-
-    if (!split_parent_path(path, parent_path, name))
-    {
-        return 0;
-    }
-
-    fs_node_t *parent = resolve_path(parent_path);
-
-    if (!parent || parent->type != FS_DIRECTORY)
-    {
-        return 0;
-    }
-
-    if (find_child(parent, name))
-    {
-        return 0;
-    }
-
-    fs_node_t *node =
-        (fs_node_t *)kmalloc(sizeof(fs_node_t));
-
-    if (!node)
-    {
-        return 0;
-    }
-
-    copy_name(node->name, name);
-
-    node->type = FS_FILE;
-
-    node->data = 0;
-    node->size = 0;
-
-    node->permissions = 0xFFFF;
-
-    node->parent = parent;
-    node->children = 0;
-
-    node->next = parent->children;
-    parent->children = node;
-
-    return 1;
-}
-
-int fs_mkdir (
-    const char *path
-)
-{
-    char parent_path[FS_MAX_PATH];
-    char name[FS_MAX_NAME];
-
-    if (!split_parent_path(path, parent_path, name))
-    {
-        return 0;
-    }
-
-    fs_node_t *parent = resolve_path(parent_path);
-
-    if (!parent)
-    {
-        return 0;
-    }
-
-    if (find_child(parent, name))
-    {
-        return 0;
-    }
-
-    fs_node_t *node =
-        (fs_node_t *)kmalloc(sizeof(fs_node_t));
-
-    if (!node)
-    {
-        return 0;
-    }
-
-    copy_name(node->name, name);
-
-    node->type = FS_DIRECTORY;
-
-    node->data = 0;
-    node->size = 0;
-
-    node->permissions = 0xFFFF;
-
-    node->parent = parent;
-    node->children = 0;
-
-    node->next = parent->children;
-    parent->children = node;
-
-    return 1;
-}
-
-int fs_write (
-    const char *path, const char *data
-)
-{
-    if (!path_is_ramfs(path))
-    {
-        return 0;
-    }
-
-    fs_node_t *node = resolve_path(path);
-
-    if (!node)
-    {
-        return 0;
-    }
-
-    unsigned int len = 0;
-
-    while (data[len])
-    {
-        len++;
-    }
-
-    if (node->data)
-    {
-        kfree(node->data);
-    }
-
-    node->data = (char *)kmalloc(len + 1);
-
-    if (!node->data)
-    {
-        return 0;
-    }
-
-    for (unsigned int i = 0; i < len; i++)
-    {
-        node->data[i] = data[i];
-    }
-
-    node->data[len] = 0;
-
-    node->size = len;
-
-    return 1;
-}
-
-char *fs_read (
-    const char *path
-)
-{
-    if (!path_is_ramfs(path))
-    {
-        return 0;
-    }
-
-    fs_node_t *node = resolve_path(path);
-
-    if (!node)
-    {
-        return 0;
-    }
-
-    return node->data;
-}
-
-static void fs_remove_recursive (
-    fs_node_t *node
-)
-{
-    if (!node)
-        return;
-
-    fs_node_t *child = node->children;
-    while (child)
-    {
-        fs_node_t *next = child->next;
-        fs_remove_recursive(child);
-        child = next;
-    }
-
-    if (node->data)
-    {
-        kfree(node->data);
-    }
-
-    kfree(node);
-}
-
-int fs_remove (
-    const char *path
-)
-{
-    fs_node_t *node = resolve_path(path);
-    if (!node || !node->parent)
-    {
-        return 0;
-    }
-
-    if (!unlink_child(node->parent, node))
-    {
-        return 0;
-    }
-
-    fs_remove_recursive(node);
-
-    return 1;
-}
-
-int fs_rename (
-    const char *path, const char *new_name
-)
-{
-    fs_node_t *node = resolve_path(path);
-    if (!node)
-        return 0;
-
-    copy_name(node->name, new_name);
-    return 1;
-}
-
-int fs_move (
-    const char *src, const char *dst
-)
-{
-    fs_node_t *node = resolve_path(src);
-    if (!node || !node->parent)
-        return 0;
-
-    char parent_path[FS_MAX_PATH];
-    char name[FS_MAX_NAME];
-
-    if (!split_parent_path(dst, parent_path, name))
-    {
-        return 0;
-    }
-
-    fs_node_t *new_parent = resolve_path(parent_path);
-    if (!new_parent)
-        return 0;
-
-    fs_node_t *existing = find_child(new_parent, name);
-
-    if (existing && existing != node)
-    {
-        return 0;
-    }
-
-    unlink_child(node->parent, node);
-
-    node->parent = new_parent;
-    copy_name(node->name, name);
-
-    node->next = new_parent->children;
-    new_parent->children = node;
-
-    return 1;
-}
-
-int fs_copy (
-    const char *src, const char *dst
-)
-{
-    fs_node_t *node = resolve_path(src);
-
-    if (!node)
-    {
-        return 0;
-    }
-
-    if (strcmp(src, dst))
-    {
-        return 0;
-    }
-
-    char parent_path[FS_MAX_PATH];
-    char name[FS_MAX_NAME];
-
-    if (!split_parent_path(dst, parent_path, name))
-    {
-        return 0;
-    }
-
-    fs_node_t *parent = resolve_path(parent_path);
-
-    if (!parent)
-    {
-        return 0;
-    }
-
-    fs_node_t *existing = find_child(parent, name);
-
+    (void)ctx;
+    node_t *n, *parent;
+    const char *name;
+    int status = lookup(from, &n);
+    if (status < 0)
+        return status;
+    status = parent_for(to, &parent, &name);
+    if (status < 0)
+        return status;
+    node_t *existing = child(parent, name, strlen(name));
     if (existing)
-    {
-        if (existing->type != FS_FILE)
-        {
-            return 0;
-        }
-
-        if (node->type != FS_FILE)
-        {
-            return 0;
-        }
-
-        if (existing->data)
-        {
-            kfree(existing->data);
-            existing->data = 0;
-        }
-
-        existing->size = node->size;
-
-        if (node->data)
-        {
-            existing->data = kmalloc(node->size + 1);
-
-            if (!existing->data)
-            {
-                return 0;
-            }
-
-            for (unsigned int i = 0; i < node->size; i++)
-            {
-                existing->data[i] = node->data[i];
-            }
-
-            existing->data[node->size] = 0;
-        }
-
-        return 1;
-    }
-
-    fs_node_t *copy = copy_node(node, parent);
-
-    if (!copy)
-    {
-        return 0;
-    }
-
-    copy_name(copy->name, name);
-
-    return 1;
+        return existing == n ? 0 : K_EXISTS;
+    for (node_t *p = parent; p; p = p->parent)
+        if (p == n)
+            return K_INVALID;
+    unlink_node(n);
+    n->next = parent->children;
+    n->parent = parent;
+    strcpy(n->info.name, name);
+    parent->children = n;
+    return 0;
 }
 
-void fs_list_path (
-    const char *path
+static int ram_truncate (
+    void *ctx, const char *path
 )
 {
-    fs_node_t *dir = resolve_path(path);
-
-    if (!dir)
-    {
-        kprint("Directory not found\n");
-        return;
-    }
-
-    fs_node_t *current = dir->children;
-
-    while (current)
-    {
-        if (current->type == FS_DIRECTORY)
-        {
-            kprint("[D] ");
-        }
-        else
-        {
-            kprint("[*] ");
-        }
-
-        kprint(current->name);
-        kprintln();
-
-        current = current->next;
-    }
+    (void)ctx;
+    node_t *n;
+    int status = lookup(path, &n);
+    if (status < 0)
+        return status;
+    kfree(n->data);
+    n->data = 0;
+    n->capacity = n->info.size = 0;
+    return 0;
 }
 
-void fs_list (
+static int64_t ram_read (
+    void *ctx,
+    const char *path,
+    uint64_t offset,
+    void *buf,
+    size_t size,
+    fs_read_cursor_t *cursor
+)
+{
+    (void)ctx;
+    (void)cursor;
+    node_t *n;
+    int status = lookup(path, &n);
+    if (status < 0)
+        return status;
+    if (offset >= n->info.size || !size)
+        return 0;
+    if (size > n->info.size - offset)
+        size = n->info.size - offset;
+    memcpy(buf, n->data + offset, size);
+    return size;
+}
+
+static int64_t ram_write (
+    void *ctx,
+    const char *path,
+    uint64_t offset,
+    const void *buf,
+    size_t size
+)
+{
+    (void)ctx;
+    node_t *n;
+    int status = lookup(path, &n);
+    if (status < 0)
+        return status;
+    if (offset > n->info.size || size > SIZE_MAX - offset)
+        return K_RANGE;
+    if (!size)
+        return 0;
+    size_t end = offset + size;
+    if (end > n->capacity)
+    {
+        uint8_t *data = kmalloc(end);
+        if (!data)
+            return K_NOMEM;
+        if (n->info.size)
+            memcpy(data, n->data, n->info.size);
+        kfree(n->data);
+        n->data = data;
+        n->capacity = end;
+    }
+    memcpy(n->data + offset, buf, size);
+    if (end > n->info.size)
+        n->info.size = end;
+    return size;
+}
+
+int ramfs_init (
     void
 )
 {
-    fs_list_path("RAM:/");
+    static const fs_ops_t ops = {ram_stat,
+                                 ram_readdir,
+                                 ram_create,
+                                 ram_remove,
+                                 ram_rename,
+                                 ram_truncate,
+                                 ram_read,
+                                 ram_write,
+                                 0,
+                                 0};
+    return vfs_mount(VFS_RAM, &ops, 0, 0);
 }

@@ -6,6 +6,7 @@ typedef struct
 {
     framebuffer_mode_t mode;
     volatile uint8_t *address;
+    uint32_t white;
     uint8_t pixel_size;
 } linear_framebuffer_t;
 
@@ -61,38 +62,69 @@ static uint32_t pack_colour (
     const linear_framebuffer_t *fb, uint32_t colour
 )
 {
+    if (!colour)
+        return 0;
+    if (colour == 0xFFFFFF)
+        return fb->white;
     return pack_channel(colour >> 16, fb->mode.red) |
            pack_channel(colour >> 8, fb->mode.green) |
            pack_channel(colour, fb->mode.blue);
 }
 
-static inline void write_pixel (
-    volatile uint8_t *pixel, uint8_t size, uint32_t packed
+struct pixel16
+{
+    uint16_t value;
+} __attribute__((packed));
+
+struct pixel32
+{
+    uint32_t value;
+} __attribute__((packed));
+
+static inline void store_rgb24 (
+    volatile uint8_t *pixel, uint32_t colour
 )
 {
-    struct pixel16
-    {
-        uint16_t value;
-    } __attribute__((packed));
-    struct pixel32
-    {
-        uint32_t value;
-    } __attribute__((packed));
+    pixel[0] = colour;
+    pixel[1] = colour >> 8;
+    pixel[2] = colour >> 16;
+}
 
-    switch (size)
+static void fill_row (
+    volatile uint8_t *row,
+    size_t pixels,
+    unsigned pixel_size,
+    uint32_t packed
+)
+{
+    // Keep the framebuffer writes explicit and confined to
+    // this row.
+    if (pixel_size == 4)
+        __asm__ volatile("rep stosl"
+                         : "+D"(row), "+c"(pixels)
+                         : "a"(packed)
+                         : "memory");
+    else if (pixel_size == 2)
+        __asm__ volatile("rep stosw"
+                         : "+D"(row), "+c"(pixels)
+                         : "a"(packed)
+                         : "memory");
+    else if (!packed)
     {
-    case 2:
-        ((volatile struct pixel16 *)pixel)->value = packed;
-        break;
-    case 3:
-        pixel[0] = packed;
-        pixel[1] = packed >> 8;
-        pixel[2] = packed >> 16;
-        break;
-    case 4:
-        ((volatile struct pixel32 *)pixel)->value = packed;
-        break;
+        size_t bytes = pixels * 3, words = bytes / 4,
+               tail = bytes % 4;
+        __asm__ volatile("rep stosl"
+                         : "+D"(row), "+c"(words)
+                         : "a"(0)
+                         : "memory");
+        __asm__ volatile("rep stosb"
+                         : "+D"(row), "+c"(tail)
+                         : "a"(0)
+                         : "memory");
     }
+    else
+        for (size_t x = 0; x < pixels; x++)
+            store_rgb24(row + x * 3, packed);
 }
 
 static void fill (
@@ -105,10 +137,9 @@ static void fill (
     {
         volatile uint8_t *row =
             fb->address + (uint64_t)y * fb->mode.pitch;
-        for (uint32_t x = 0; x < fb->mode.width; x++)
-            write_pixel(row + (uint64_t)x * fb->pixel_size,
-                        fb->pixel_size,
-                        packed);
+        fill_row(
+            row, fb->mode.width, fb->pixel_size, packed
+        );
     }
 }
 
@@ -117,6 +148,7 @@ static void blit_mono (
     uint32_t x,
     uint32_t y,
     const uint8_t *rows,
+    uint32_t width,
     uint32_t height,
     uint32_t foreground,
     uint32_t background
@@ -125,19 +157,38 @@ static void blit_mono (
     const linear_framebuffer_t *fb = context;
     uint32_t colours[] = {pack_colour(fb, background),
                           pack_colour(fb, foreground)};
-    for (uint32_t row = 0; row < height; row++)
+    uint32_t stride = (width + 7) / 8;
+    for (uint32_t row = 0; row < height;
+         row++, rows += stride)
     {
         volatile uint8_t *pixels =
             fb->address +
             (uint64_t)(y + row) * fb->mode.pitch +
             (uint64_t)x * fb->pixel_size;
-        for (unsigned col = 0; col < 8;
-             col++, pixels += fb->pixel_size)
-            write_pixel(
-                pixels,
-                fb->pixel_size,
-                colours[(rows[row] >> (7 - col)) & 1]
-            );
+        switch (fb->pixel_size)
+        {
+        case 2:
+            for (unsigned col = 0; col < width; col++)
+                ((volatile struct pixel16 *)pixels)[col]
+                    .value = colours[(rows[col / 8] >>
+                                      (7 - col % 8)) &
+                                     1];
+            break;
+        case 3:
+            for (unsigned col = 0; col < width; col++)
+                store_rgb24(pixels + col * 3,
+                            colours[(rows[col / 8] >>
+                                     (7 - col % 8)) &
+                                    1]);
+            break;
+        case 4:
+            for (unsigned col = 0; col < width; col++)
+                ((volatile struct pixel32 *)pixels)[col]
+                    .value = colours[(rows[col / 8] >>
+                                      (7 - col % 8)) &
+                                     1];
+            break;
+        }
     }
 }
 
@@ -163,7 +214,12 @@ int framebuffer_init (
     static const graphics_driver_t driver = {fill,
                                              blit_mono};
     linear = (linear_framebuffer_t){
-        *mode, address, (mode->bpp + 7U) / 8U};
+        .mode = *mode,
+        .address = address,
+        .white = channel_mask(mode->red, mode->bpp) |
+                 channel_mask(mode->green, mode->bpp) |
+                 channel_mask(mode->blue, mode->bpp),
+        .pixel_size = (mode->bpp + 7U) / 8U};
     graphics_bind(
         &driver, &linear, mode->width, mode->height
     );

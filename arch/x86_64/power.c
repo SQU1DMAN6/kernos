@@ -1,5 +1,9 @@
 #include "../../include/power.h"
+#include "../../include/acpi.h"
 #include "../../include/io.h"
+#include "../../include/serial.h"
+#include "../../include/system.h"
+#include "../../include/terminal.h"
 
 void reboot (
     void
@@ -19,4 +23,22 @@ void reboot (
                      : "memory");
     for (;;)
         __asm__ volatile("hlt");
+}
+
+_Noreturn void poweroff (
+    void
+)
+{
+    int status = sys_sync();
+    interrupts_save();
+    const char *message =
+        status < 0 ? sys_error(status) : acpi_request_s5();
+    kprint(message);
+    kprint("\nCPU halted.\n");
+    render_terminal();
+    serial_write_string("[ POWER ] ");
+    serial_write_string(message);
+    serial_write_string("\n[ POWER ] CPU halted\n");
+    for (;;)
+        __asm__ volatile("cli; hlt" ::: "memory");
 }
