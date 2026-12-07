@@ -36,7 +36,19 @@ void graphics_fill (
 )
 {
     if (active)
+    {
         active->fill(context, colour);
+    }
+}
+
+void graphics_present (
+    void
+)
+{
+    if (active && active->present)
+    {
+        active->present(context);
+    }
 }
 
 void graphics_blit_mono (
@@ -51,9 +63,13 @@ void graphics_blit_mono (
 {
     if (!active || !bitmap_width || x > width ||
         bitmap_width > width - x || y >= height)
+    {
         return;
+    }
     if (row_count > height - y)
+    {
         row_count = height - y;
+    }
     active->blit_mono(context,
                       x,
                       y,

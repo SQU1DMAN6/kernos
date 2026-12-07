@@ -201,6 +201,7 @@ gdt_end:
 
 section .bss align=4096
 global boot_pml4
+global boot_pd
 global stack_top
 boot_pml4: resq 512
 boot_pdpt: resq 512

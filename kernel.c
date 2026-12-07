@@ -141,7 +141,7 @@ void kmain (
             "Framebuffer too small for the terminal"
         );
 
-    kprint("Booting Kernos 0.7.5 in x86_64 long mode\n");
+    kprint("Booting Kernos 0.7.6 in x86_64 long mode\n");
     render_terminal();
     serial_write_string(
         "[ BOOT ] First terminal frame drawn\n"
@@ -232,7 +232,7 @@ void kmain (
         kprint("[ INFO ] No usable PS/2 or USB keyboard "
                "controller\n");
     kprint(
-        "\nWelcome to Kernos 0.7.5, written by Quan Thai\n"
+        "\nWelcome to Kernos 0.7.6, written by Quan Thai\n"
         "Type 'help' for info on commands.\n\n"
     );
     shell_prompt();

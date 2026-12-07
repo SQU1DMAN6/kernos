@@ -22,6 +22,7 @@ int keyboard_pending (void);
 void keyboard_process (void);
 void keyboard_set_polling (int legacy, unsigned usb_hosts);
 int keyboard_poll_sources (void);
+// Service scroll and Escape keys during foreground output.
 int keyboard_check_cancel (void);
 keyboard_stats_t keyboard_stats (void);
 

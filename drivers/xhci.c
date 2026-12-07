@@ -992,6 +992,21 @@ static int start_host (
     *host->segments = (event_segment_t){
         dma_address(host->events), RING_SIZE, 0};
     host->event_cycle = 1;
+
+    // A controller can fetch the event ring segment
+    // table as soon as ERSTBA is written, even while
+    // halted. Firmware may have disabled bus mastering.
+    uint16_t required =
+        PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER;
+    if ((pci_update_command(
+             device, required | PCI_COMMAND_INTX_DISABLE, 0
+         ) &
+         required) != required)
+    {
+        return 0;
+    }
+    __asm__ volatile("sfence" ::: "memory");
+
     reg_write(host->op, CONFIG, host->slots);
     reg_address(host->op, DCBAAP, dma_address(host->dcbaa));
     reg_address(host->op,
@@ -1006,13 +1021,6 @@ static int start_host (
                 ERSTBA,
                 dma_address(host->segments));
 
-    uint16_t required =
-        PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER;
-    if ((pci_update_command(
-             device, required | PCI_COMMAND_INTX_DISABLE, 0
-         ) &
-         required) != required)
-        return 0;
     host->running = 1;
     reg_write(host->op, USBCMD, HC_RUN);
     if (!wait_reg(host->op,

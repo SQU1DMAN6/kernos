@@ -3,7 +3,6 @@
 #include "../../include/io.h"
 #include "../../include/keyboard_map.h"
 #include "../../include/shell.h"
-#include "../../include/string.h"
 #include "../../include/system.h"
 #include "../../include/terminal.h"
 #include "../../include/xhci.h"
@@ -40,7 +39,7 @@ static unsigned shifts, controls;
 static unsigned polled_usb;
 static int polled_legacy, checking_cancel, cancelled;
 static unsigned pause_bytes;
-static int caps_lock, caps_down, extended, redraw_pending;
+static int caps_lock, caps_down, extended;
 
 static int controller_ready (
     void
@@ -49,7 +48,9 @@ static int controller_ready (
     for (unsigned i = 0; i < 32768; i++)
     {
         if (!(read_port(STATUS_PORT) & INPUT_FULL))
+        {
             return 1;
+        }
     }
     return 0;
 }
@@ -59,7 +60,9 @@ static int controller_command (
 )
 {
     if (!controller_ready())
+    {
         return 0;
+    }
     write_port(STATUS_PORT, command);
     return 1;
 }
@@ -72,7 +75,9 @@ static int controller_read (
     {
         uint8_t status = read_port(STATUS_PORT);
         if (!(status & OUTPUT_FULL))
+        {
             continue;
+        }
         uint8_t data = read_port(DATA_PORT);
         if (!(status & (AUX_DATA | DATA_ERROR)))
         {
@@ -92,18 +97,24 @@ int keyboard_init (
               (edx & (1U << 4));
     if (read_port(STATUS_PORT) == 0xFF ||
         !controller_command(0xAD))
+    {
         return 0;
+    }
 
     for (unsigned i = 0;
          i < 32 && (read_port(STATUS_PORT) & OUTPUT_FULL);
          i++)
+    {
         (void)read_port(DATA_PORT);
+    }
 
     uint8_t config;
     if (!controller_command(0x20) ||
         !controller_read(&config) ||
         !controller_command(0x60) || !controller_ready())
+    {
         return 0;
+    }
 
     // Enable IRQ1 and translation from set 2 to set 1.
     write_port(DATA_PORT, (config | 0x41) & ~0x10);
@@ -116,7 +127,9 @@ static uint64_t read_cycles (
 {
     uint32_t low, high;
     if (!has_tsc)
+    {
         return 0;
+    }
     __asm__ volatile("lfence; rdtsc; lfence"
                      : "=a"(low), "=d"(high)::"memory");
     return ((uint64_t)high << 32) | low;
@@ -130,11 +143,15 @@ static void drain_controller (
     {
         uint8_t status = read_port(STATUS_PORT);
         if (!(status & OUTPUT_FULL) || status == 0xFF)
+        {
             return;
+        }
 
         uint8_t code = read_port(DATA_PORT);
         if (status & AUX_DATA)
+        {
             continue;
+        }
 
         unsigned write_index =
             __atomic_load_n(&head, __ATOMIC_RELAXED);
@@ -169,7 +186,9 @@ void keyboard_poll (
     static uint64_t next_poll;
     uint64_t now = clock_ms();
     if (now < next_poll)
+    {
         return;
+    }
 
     next_poll = now + 1;
 
@@ -236,97 +255,104 @@ static unsigned key_value (
                                   ? keyboard_shift_map[code]
                                   : keyboard_map[code];
     if (caps_lock && character >= 'a' && character <= 'z')
+    {
         character -= 'a' - 'A';
+    }
     else if (caps_lock && character >= 'A' &&
              character <= 'Z')
+    {
         character += 'a' - 'A';
+    }
     return character;
 }
 
-static int apply_key (
+static int scroll_key (
+    unsigned key, int shifted, int control
+)
+{
+    if ((!shifted && !control) ||
+        (key != TERM_KEY_UP && key != TERM_KEY_DOWN))
+    {
+        return 0;
+    }
+
+    terminal_state_t display;
+    int lines = 1;
+    if (shifted && control &&
+        !sys_terminal_get_state(&display))
+    {
+        lines = display.rows;
+    }
+    sys_terminal_scroll(key == TERM_KEY_UP ? lines
+                                           : -lines);
+    return 1;
+}
+
+static unsigned word_key (
+    unsigned key
+)
+{
+    switch (key)
+    {
+    case TERM_KEY_LEFT:
+        return TERM_KEY_WORD_LEFT;
+    case TERM_KEY_RIGHT:
+        return TERM_KEY_WORD_RIGHT;
+    case TERM_KEY_DELETE:
+        return TERM_KEY_WORD_DELETE;
+    case '\b':
+        return TERM_KEY_WORD_BACKSPACE;
+    default:
+        return 0;
+    }
+}
+
+static void apply_key (
     uint8_t code, int is_extended, int shifted, int control
 )
 {
     if (!is_extended && code == 0x3A)
     {
         caps_lock = !caps_lock;
-        return 0;
+        return;
     }
 
     unsigned key = key_value(code, is_extended, shifted);
     if (checking_cancel)
     {
         cancelled |= key == 27;
-        return 0;
+        scroll_key(key, shifted, control);
+        return;
     }
-    if (terminal_capture_key(control ? 0 : key))
-        return 0;
+    if (terminal_capture_key(control ? word_key(key) : key))
+    {
+        return;
+    }
     if (key == 27)
     {
         sys_terminal_scroll(0);
-        return 0;
+        return;
+    }
+    if (scroll_key(key, shifted, control))
+    {
+        return;
     }
 
     switch (key)
     {
-    case TERM_KEY_LEFT:
-        if (input_cursor)
-            input_cursor--;
-        return 1;
-    case TERM_KEY_RIGHT:
-        if (input_cursor < input_length)
-            input_cursor++;
-        return 1;
     case TERM_KEY_UP:
-        if (shifted)
-        {
-            terminal_state_t display;
-            int lines = 1;
-            if (control &&
-                !sys_terminal_get_state(&display))
-                lines = display.rows;
-            sys_terminal_scroll(lines);
-            return 0;
-        }
-        return shell_history_move(-1);
+        shell_history_move(-1);
+        return;
     case TERM_KEY_DOWN:
-        if (shifted)
-        {
-            terminal_state_t display;
-            int lines = 1;
-            if (control &&
-                !sys_terminal_get_state(&display))
-                lines = display.rows;
-            sys_terminal_scroll(-lines);
-            return 0;
-        }
-        return shell_history_move(1);
-    case TERM_KEY_HOME:
-        input_cursor = 0;
-        return 1;
-    case TERM_KEY_END:
-        input_cursor = input_length;
-        return 1;
-    case TERM_KEY_DELETE:
-        term_del();
-        return 1;
+        shell_history_move(1);
+        return;
     case '\n':
         execute_command();
-        return 0;
-    case '\b':
-        term_backspace();
-        return 1;
+        return;
+    default:
+        terminal_input_key(control ? word_key(key) : key);
+        return;
     }
-
-    if (!key || key > 255 ||
-        input_length == INPUT_BUFFER_SIZE - 1)
-        return 0;
-    memmove(input_buffer + input_cursor + 1,
-            input_buffer + input_cursor,
-            input_length - input_cursor + 1);
-    input_buffer[input_cursor++] = key;
-    input_length++;
-    return 1;
 }
 
 void keyboard_key_press (
@@ -334,7 +360,9 @@ void keyboard_key_press (
 )
 {
     if (code >= 128)
+    {
         return;
+    }
     if (key_head - key_tail == QUEUE_CAPACITY)
     {
         stats.dropped++;
@@ -373,9 +401,13 @@ static void handle_scan_byte (
     {
         unsigned mask = is_extended ? 2 : 1;
         if (released)
+        {
             controls &= ~mask;
+        }
         else
+        {
             controls |= mask;
+        }
         return;
     }
 
@@ -383,24 +415,32 @@ static void handle_scan_byte (
     {
         unsigned mask = code == 0x2A ? 1 : 2;
         if (released)
+        {
             shifts &= ~mask;
+        }
         else
+        {
             shifts |= mask;
+        }
         return;
     }
 
     if (!is_extended && code == 0x3A)
     {
         if (!released && !caps_down)
+        {
             keyboard_key_press(code, 0, shifts, controls);
+        }
         caps_down = !released;
         return;
     }
 
     if (!released)
+    {
         keyboard_key_press(
             code, is_extended, shifts, controls
         );
+    }
 }
 
 void keyboard_process (
@@ -434,7 +474,9 @@ void keyboard_process (
             __atomic_load_n(&tail, __ATOMIC_RELAXED);
         if (index ==
             __atomic_load_n(&head, __ATOMIC_ACQUIRE))
+        {
             break;
+        }
 
         scan_byte_t event = queue[index % QUEUE_CAPACITY];
         __atomic_store_n(&tail,
@@ -444,7 +486,9 @@ void keyboard_process (
         stats.processed++;
         stats.total_cycles += elapsed;
         if (elapsed > stats.longest_cycles)
+        {
             stats.longest_cycles = elapsed;
+        }
         handle_scan_byte(event.code);
     }
 
@@ -452,14 +496,9 @@ void keyboard_process (
     {
         key_event_t key =
             key_events[key_tail++ % QUEUE_CAPACITY];
-        redraw_pending |= apply_key(
+        apply_key(
             key.code, key.extended, key.shifted, key.control
         );
-    }
-    if (redraw_pending)
-    {
-        redraw_pending = 0;
-        redraw_input_line();
     }
 }
 
@@ -476,9 +515,13 @@ int keyboard_poll_sources (
 )
 {
     if (polled_usb)
+    {
         polled_usb = xhci_poll();
+    }
     if (polled_legacy)
+    {
         keyboard_poll();
+    }
     return polled_legacy || polled_usb;
 }
 

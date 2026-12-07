@@ -18,6 +18,9 @@ uint64_t physical_address_limit (void);
 void *vm_map_physical (uint64_t physical,
                        size_t size,
                        vm_memory_type_t type);
+void *vm_map_framebuffer (uint64_t physical,
+                          size_t size,
+                          int *write_combining);
 int vm_unmap (void *pointer, size_t size);
 
 #endif

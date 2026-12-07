@@ -478,8 +478,10 @@ static int run (
                           argc - 2);
     if (strcmp(cmd, "cat") && argc == 2)
         return file_cat(argv[1]);
-    if (strcmp(cmd, "bd"))
+    if (strcmp(cmd, "bd") || strcmp(cmd, "xxd"))
+    {
         return file_dump(argc, argv);
+    }
     if (strcmp(cmd, "echo"))
     {
         for (int i = 1; i < argc; i++)
@@ -535,6 +537,7 @@ static int run (
                "    append <path> <text>\n"
                "    cat <path>\n"
                "    bd [-H|-B] [-1] [-3] <path>\n"
+               "    xxd <path>  Alias for bd\n\n"
                "System Operations:\n"
                "    echo [text]\n"
                "    clear\n"
@@ -545,10 +548,11 @@ static int run (
                "    selftest\n"
                "    reboot\n"
                "    poweroff\n\n"
-               "Hold Down [Shift] and press arrow keys to "
-               "scroll terminal.\n"
-               "Use [Ctrl] while doing so to increase "
-               "scroll distance.\n");
+               "Ctrl+Up/Down or Shift+Up/Down scroll one "
+               "line.\n"
+               "Ctrl+Shift+Up/Down scroll one page.\n"
+               "Ctrl+Left/Right move by word.\n"
+               "Ctrl+Backspace/Delete erase by word.\n");
     // kprint(
     //     "lsdisk  mount [-ro|-rw] number  umount "
     //     "number\n"

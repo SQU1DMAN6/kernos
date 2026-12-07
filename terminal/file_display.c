@@ -9,7 +9,8 @@ enum
 {
     STREAM_BYTES = 4096,
     SAMPLE_BYTES = 512,
-    DUMP_BYTES = 16
+    DUMP_BYTES = 16,
+    FRAME_INTERVAL_MS = 80
 };
 
 _Static_assert(
@@ -33,9 +34,13 @@ static int64_t read_chunk (
         int64_t count =
             sys_read(fd, out + used, limit - used);
         if (count < 0)
+        {
             return count;
+        }
         if (!count)
+        {
             break;
+        }
         used += count;
     }
     return used;
@@ -50,7 +55,9 @@ static int binary_sample (
     {
         unsigned byte = bytes[i];
         if (!byte)
+        {
             return 1;
+        }
         controls += (byte < 32 && byte != '\n' &&
                      byte != '\r' && byte != '\t') ||
                     byte == 127 || byte >= 254;
@@ -67,7 +74,9 @@ static int output_progress (
     if (keyboard_check_cancel())
     {
         if (!at_line_start)
+        {
             kprintln();
+        }
         kprint("Output interrupted\n");
         return 0;
     }
@@ -75,7 +84,7 @@ static int output_progress (
     if (now >= *next_frame)
     {
         render_terminal();
-        *next_frame = now + 33;
+        *next_frame = clock_ms() + FRAME_INTERVAL_MS;
     }
     return 1;
 }
@@ -86,19 +95,24 @@ int file_cat (
 {
     int fd = sys_open(path, VFS_READ);
     if (fd < 0)
+    {
         return fd;
+    }
 
     uint8_t bytes[STREAM_BYTES];
-    int64_t count = read_chunk(fd, bytes, SAMPLE_BYTES);
-    int at_line_start = 1;
-    uint64_t next_frame = 0;
     clock_init();
+    uint64_t next_frame = clock_ms() + FRAME_INTERVAL_MS;
+    size_t limit = SAMPLE_BYTES;
+    int64_t count = read_chunk(fd, bytes, limit);
+    int at_line_start = 1;
     while (count > 0)
     {
         if (binary_sample(bytes, count))
         {
             if (!at_line_start)
+            {
                 kprintln();
+            }
             at_line_start = 1;
             kprint(path);
             kprint(" appears to be a binary file.\n"
@@ -109,15 +123,22 @@ int file_cat (
 
         sys_terminal_write(bytes, count);
         at_line_start = bytes[count - 1] == '\n';
+        if ((size_t)count < limit)
+        {
+            break;
+        }
         if (!output_progress(&next_frame, at_line_start))
         {
             at_line_start = 1;
             break;
         }
-        count = read_chunk(fd, bytes, sizeof(bytes));
+        limit = sizeof(bytes);
+        count = read_chunk(fd, bytes, limit);
     }
     if (!at_line_start)
+    {
         kprintln();
+    }
     int status = sys_close(fd);
     return count < 0 ? count : status;
 }
@@ -136,18 +157,26 @@ static size_t format_row (
     {
         unsigned digits = offset > UINT32_MAX ? 16 : 8;
         for (unsigned n = digits; n; n--)
+        {
             *out++ = hex[(offset >> (4 * (n - 1))) & 15];
+        }
         *out++ = ':';
         *out++ = ' ';
     }
     for (unsigned i = 0; i < count; i++)
     {
         if (i)
+        {
             *out++ = ' ';
+        }
         unsigned byte = bytes[i];
         if (options.binary)
+        {
             for (unsigned bit = 8; bit; bit--)
+            {
                 *out++ = '0' + ((byte >> (bit - 1)) & 1);
+            }
+        }
         else
         {
             *out++ = hex[byte >> 4];
@@ -159,11 +188,15 @@ static size_t format_row (
         unsigned padding = 2 + (DUMP_BYTES - count) *
                                    (options.binary ? 9 : 3);
         while (padding--)
+        {
             *out++ = ' ';
+        }
         for (unsigned i = 0; i < count; i++)
+        {
             *out++ = bytes[i] >= 32 && bytes[i] < 127
                          ? bytes[i]
                          : '.';
+        }
     }
     *out++ = '\n';
     return out - row;
@@ -175,12 +208,15 @@ static int dump_file (
 {
     int fd = sys_open(path, VFS_READ);
     if (fd < 0)
+    {
         return fd;
+    }
 
     uint8_t bytes[STREAM_BYTES];
-    uint64_t offset = 0, next_frame = 0;
+    uint64_t offset = 0;
     int64_t count;
     clock_init();
+    uint64_t next_frame = clock_ms() + FRAME_INTERVAL_MS;
     while ((count = read_chunk(fd, bytes, sizeof(bytes))) >
            0)
     {
@@ -189,15 +225,20 @@ static int dump_file (
             char row[18 + DUMP_BYTES * 10 + 2];
             unsigned length = count - i;
             if (length > DUMP_BYTES)
+            {
                 length = DUMP_BYTES;
+            }
             size_t used = format_row(
                 row, bytes + i, length, offset, options
             );
             sys_terminal_write(row, used);
             offset += length;
         }
-        if (!output_progress(&next_frame, 1))
+        if ((size_t)count < sizeof(bytes) ||
+            !output_progress(&next_frame, 1))
+        {
             break;
+        }
     }
     int status = sys_close(fd);
     return count < 0 ? count : status;
@@ -214,14 +255,19 @@ int file_dump (
     {
         const char *option = argv[index] + 1;
         if (!*option)
+        {
             goto usage;
+        }
         for (; *option; option++)
+        {
             switch (*option)
             {
             case 'H':
             case 'B':
                 if (mode && mode != *option)
+                {
                     goto usage;
+                }
                 mode = *option;
                 break;
             case '1':
@@ -238,9 +284,12 @@ int file_dump (
             default:
                 goto usage;
             }
+        }
     }
     if (index != argc - 1)
+    {
         goto usage;
+    }
     options.binary = mode == 'B';
     return dump_file(argv[index], options);
 

@@ -38,7 +38,7 @@ compile_commands.json: Makefile $(SOURCES)
 	@printf '%s\n' $(SOURCES) | python3 -c 'import json, os, sys; print(json.dumps([{"directory": os.getcwd(), "file": f, "command": "$(CC) $(CFLAGS) -c " + f} for f in sys.stdin.read().splitlines()], indent=2))' > $@
 
 clangd-check: compile_commands.json
-	@set -e; for file in $(SOURCES) fs/*.h include/*.h; do \
+	@set -e; for file in $(SOURCES) $(wildcard fs/*.h include/*.h); do \
 		printf 'clangd %s\n' "$$file"; \
 		clangd --tweaks=none --check="$$file" --compile-commands-dir=. --log=error; \
 	done
@@ -112,3 +112,7 @@ qemu-v07-test: iso $(BUILD)/test-nvme $(addprefix $(BUILD)/test-frame-,NARROW SH
 .PHONY: qemu-v075-test
 qemu-v075-test: iso
 	python3 tests/qemu_v075.py
+
+.PHONY: qemu-v076-test
+qemu-v076-test: iso
+	python3 tests/qemu_v076.py
