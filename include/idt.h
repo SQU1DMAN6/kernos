@@ -12,6 +12,7 @@ typedef struct
 
 void idt_init (void);
 void irq_set_handler (unsigned irq, void (*handler)(void));
-void interrupt_dispatch (const interrupt_frame_t *frame);
+void idt_set_kernel_stack (uintptr_t top);
+void interrupt_dispatch (interrupt_frame_t *frame);
 
 #endif

@@ -486,6 +486,24 @@ int64_t vfs_read (
     return n;
 }
 
+int64_t vfs_read_at (
+    int fd, uint64_t offset, void *buffer, size_t size
+)
+{
+    file_t *file = find_file(fd);
+    if (!file || !(file->flags & VFS_READ) ||
+        (!buffer && size) || size > INT64_MAX)
+    {
+        return K_INVALID;
+    }
+    return file->mount->ops->read(file->mount->context,
+                                  file->path,
+                                  offset,
+                                  buffer,
+                                  size,
+                                  &file->read_cursor);
+}
+
 int64_t vfs_write (
     int fd, const void *buf, size_t size
 )

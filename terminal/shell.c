@@ -1,12 +1,13 @@
 #include "../include/shell.h"
+#include "../include/exec_path.h"
 #include "../include/file_display.h"
 #include "../include/file_ops.h"
 #include "../include/keyboard.h"
-#include "../include/kvim.h"
 #include "../include/memory.h"
 #include "../include/pci.h"
 #include "../include/pmm.h"
 #include "../include/power.h"
+#include "../include/process.h"
 #include "../include/selftest.h"
 #include "../include/status.h"
 #include "../include/string.h"
@@ -18,20 +19,52 @@ static char command_history[COMMAND_HISTORY_SIZE]
                            [INPUT_BUFFER_SIZE];
 static uint64_t history_count, history_index;
 
+// Expansion can be larger than the editable input line.
+static char expanded_input[8192];
+
+static size_t path_reference (
+    const char *text
+)
+{
+    if (strncmp(text, "{PATH}", 6))
+    {
+        return 6;
+    }
+    if (strncmp(text, "PATH", 4))
+    {
+        char next = text[4];
+        if (!((next >= 'a' && next <= 'z') ||
+              (next >= 'A' && next <= 'Z') ||
+              (next >= '0' && next <= '9') || next == '_'))
+        {
+            return 4;
+        }
+    }
+    return 0;
+}
+
 static int parse_arguments (
-    char *line, char *args[]
+    const char *in, char *args[]
 )
 {
     int count = 0;
-    char *in = line, *out = line;
+    char *out = expanded_input;
+    const char *limit =
+        expanded_input + sizeof(expanded_input);
     while (*in)
     {
         while (*in == ' ' || *in == '\t')
+        {
             in++;
+        }
         if (!*in)
+        {
             break;
+        }
         if (count == MAX_ARGUMENTS)
+        {
             return K_INVALID;
+        }
         args[count++] = out;
         char quote = 0;
         while (*in &&
@@ -39,16 +72,57 @@ static int parse_arguments (
         {
             char c = *in++;
             if (c == quote)
+            {
                 quote = 0;
-            else if (!quote && (c == '"' || c == '\''))
+                continue;
+            }
+            if (!quote && (c == '"' || c == '\''))
+            {
                 quote = c;
-            else
-                *out++ = c;
+                continue;
+            }
+            if (c == '\\' &&
+                (!quote || (quote == '"' &&
+                            (*in == '"' || *in == '\\' ||
+                             *in == '$'))))
+            {
+                if (!*in)
+                {
+                    return K_INVALID;
+                }
+                c = *in++;
+            }
+            else if (c == '$' && quote != '\'')
+            {
+                size_t reference = path_reference(in);
+                if (reference)
+                {
+                    const char *value = exec_path_value();
+                    size_t length = strlen(value);
+                    if (length >= (size_t)(limit - out))
+                    {
+                        return K_RANGE;
+                    }
+                    memcpy(out, value, length);
+                    out += length;
+                    in += reference;
+                    continue;
+                }
+            }
+            if (out == limit)
+            {
+                return K_RANGE;
+            }
+            *out++ = c;
         }
         if (quote)
+        {
             return K_INVALID;
-        if (*in)
-            in++;
+        }
+        if (out == limit)
+        {
+            return K_RANGE;
+        }
         *out++ = 0;
     }
     return count;
@@ -94,9 +168,15 @@ static int write_text (
     size_t length = 0;
     for (int i = 0; i < count; i++)
     {
-        if (i)
-            text[length++] = ' ';
         size_t size = strlen(args[i]);
+        if (size + (i != 0) > sizeof(text) - length)
+        {
+            return K_RANGE;
+        }
+        if (i)
+        {
+            text[length++] = ' ';
+        }
         memcpy(text + length, args[i], size);
         length += size;
     }
@@ -394,6 +474,10 @@ static int change_mount (
                : writable ? ":/ read/write\n"
                           : ":/ read-only\n");
     }
+    if (!status && !unmount)
+    {
+        exec_mount_path(number);
+    }
     return status;
 }
 
@@ -419,8 +503,17 @@ static int run (
         return change_mount(strcmp(cmd, "umount"),
                             argc,
                             argv);
-    if (strcmp(cmd, "kvim") && argc == 2)
-        return kvim_start(argv[1]);
+    if (strcmp(cmd, "run"))
+    {
+        return argc >= 2
+                   ? exec_command(argc - 1, argv + 1, 1)
+                   : K_INVALID;
+    }
+    if (strcmp(cmd, "setpath"))
+    {
+        return argc == 2 ? exec_set_path(argv[1])
+                         : K_INVALID;
+    }
     if (strcmp(cmd, "lsdisk") && argc == 1)
         return list_disks();
     if (strcmp(cmd, "ls") && argc <= 2)
@@ -511,60 +604,73 @@ static int run (
         list_pci(argc == 2 ? argv[1] : 0);
     else if (strcmp(cmd, "input") && argc == 1)
         print_input_stats();
+    else if (strcmp(cmd, "usertest") && argc == 1)
+    {
+        if (!vm_nx_supported())
+        {
+            return K_UNSUPPORTED;
+        }
+        kprint(process_selftest()
+                   ? "Userspace protection tests passed\n"
+                   : "Userspace protection tests failed\n");
+    }
     else if (strcmp(cmd, "selftest") && argc == 1)
         kprint(kernel_selftest()
                    ? "Kernel self-test passed\n"
                    : "Kernel self-test failed\n");
     else if (strcmp(cmd, "help") && argc == 1)
-        kprint("Disk Operations:\n"
-               "    lsdisk\n"
-               "    mount [-ro|-rw] <number>\n"
-               "    umount <number>\n\n"
-               "Directory Navigation:\n"
-               "    ls <path>\n"
-               "    cd <path>\n"
-               "    pwd\n"
-               "    stat <path>\n\n"
-               "File Operations:\n"
-               "    new <path>\n"
-               "    kvim <path>\n"
-               "    mkdir <path>\n"
-               "    rm [-r] <path>\n"
-               "    rmdir <path>\n"
-               "    mv <source> <destination>\n"
-               "    cp [-r] <source> <destination>\n"
-               "    write <path> <text>\n"
-               "    append <path> <text>\n"
-               "    cat <path>\n"
-               "    bd [-H|-B] [-1] [-3] <path>\n"
-               "    xxd <path>  Alias for bd\n\n"
-               "System Operations:\n"
-               "    echo [text]\n"
-               "    clear\n"
-               "    setfont kernos8x16|kernos16x32\n"
-               "    memi\n"
-               "    pci\n"
-               "    input\n"
-               "    selftest\n"
-               "    reboot\n"
-               "    poweroff\n\n"
-               "Ctrl+Up/Down or Shift+Up/Down scroll one "
-               "line.\n"
-               "Ctrl+Shift+Up/Down scroll one page.\n"
-               "Ctrl+Left/Right move by word.\n"
-               "Ctrl+Backspace/Delete erase by word.\n");
-    // kprint(
-    //     "lsdisk  mount [-ro|-rw] number  umount "
-    //     "number\n"
-    //     "ls [path]  cd path  pwd  stat path\n"
-    //     "new path  mkdir path  rm path  rmdir path\n"
-    //     "write path text  append path text  cat path\n"
-    //     "mv source destination  cp source destination\n"
-    //     "echo  clear  memi  pci  input  selftest  "
-    //     "reboot\n"
-    // );
+        kprint(
+            "Disk Operations:\n"
+            "    lsdisk\n"
+            "    mount [-ro|-rw] <number>\n"
+            "    umount <number>\n\n"
+            "Directory Navigation:\n"
+            "    ls <path>\n"
+            "    cd <path>\n"
+            "    pwd\n"
+            "    stat <path>\n\n"
+            "File Operations:\n"
+            "    new <path>\n"
+            "    kvim <path>\n"
+            "    mkdir <path>\n"
+            "    rm [-r] <path>\n"
+            "    rmdir <path>\n"
+            "    mv <source> <destination>\n"
+            "    cp [-r] <source> <destination>\n"
+            "    write <path> <text>\n"
+            "    append <path> <text>\n"
+            "    cat <path>\n"
+            "    bd [-H|-B] [-1] [-3] <path>\n"
+            "    xxd <path>  Alias for bd\n\n"
+            "System Operations:\n"
+            "    echo [text|$PATH]\n"
+            "    clear\n"
+            "    setfont kernos8x16|kernos16x32\n"
+            "    memi\n"
+            "    pci\n"
+            "    input\n"
+            "    selftest\n"
+            "    usertest\n"
+            "    run <program|path> [args...]\n"
+            "    setpath <file>\n"
+            "    reboot\n"
+            "    poweroff\n\n"
+            "Navigation:\n"
+            "[Ctrl]+[Up/Down] or [Shift]+[Up/Down] to "
+            "scroll one "
+            "line.\n"
+            "[Ctrl]+[Shift]+[Up/Down] to scroll one page.\n"
+            "[Ctrl]+[Left/Right] to move by word.\n"
+            "[Ctrl]+[Backspace]/[Delete] to erase by "
+            "word.\n"
+        );
     else
     {
+        int status = exec_command(argc, argv, 0);
+        if (status != K_NOENT)
+        {
+            return status;
+        }
         kprint("Unknown command or arguments: ");
         kprint(cmd);
         kprintln();

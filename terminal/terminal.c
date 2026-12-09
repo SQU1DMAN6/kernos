@@ -10,8 +10,8 @@
 #include "../include/timer.h"
 #include "../include/word_edit.h"
 
-#define TERM_W 512
-#define VIEW_ROWS 256
+#define TERM_W TERMINAL_COLUMNS_LIMIT
+#define VIEW_ROWS TERMINAL_ROWS_LIMIT
 
 #define HISTORY_PREFERRED 32768
 #define HISTORY_MINIMUM 1024

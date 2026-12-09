@@ -1,0 +1,12 @@
+[programs]
+"apps/hello.elf" = ["user/apps/hello.c"]
+"apps/readandwrite.elf" = ["user/apps/readandwrite.c"]
+"apps/repeat.elf" = ["user/apps/repeat.c"]
+"apps/kvim.elf" = ["user/apps/kvim.c", "lib/string.c", "lib/status.c", "lib/word_edit.c"]
+"apps/kcalc.elf" = ["user/apps/kcalc.c"]
+
+"apps/tests/exit.elf" = ["user/tests/exit.c"]
+"apps/tests/memory_test.elf" = ["user/tests/memory_test.c"]
+"apps/tests/readonly_test.elf" = ["user/tests/readonly_test.c"]
+"apps/tests/invalid_access.elf" = ["user/tests/invalid_access.c"]
+"apps/tests/process_isolation.elf" = ["user/tests/process_isolation.c"]

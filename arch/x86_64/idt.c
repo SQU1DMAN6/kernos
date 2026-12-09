@@ -1,5 +1,6 @@
 #include "../../include/idt.h"
 #include "../../include/pic.h"
+#include "../../include/process.h"
 #include "../../include/serial.h"
 #include "../../include/terminal.h"
 #include <stddef.h>
@@ -44,7 +45,7 @@ _Static_assert(offsetof(interrupt_frame_t, vector) == 120,
                "Interrupt stub frame layout");
 
 extern void (*const interrupt_stubs[256])(void);
-extern uint64_t gdt[5];
+extern uint64_t gdt[7];
 extern char stack_top[];
 
 static struct idt_gate idt[256]
@@ -60,9 +61,11 @@ void idt_init (
 {
     tss.rsp[0] = (uintptr_t)stack_top;
     for (unsigned i = 0; i < 3; i++)
+    {
         tss.ist[i] =
             (uintptr_t)(emergency_stacks[i] +
                         sizeof(emergency_stacks[i]));
+    }
     tss.io_bitmap = sizeof(tss);
 
     uintptr_t base = (uintptr_t)&tss;
@@ -83,6 +86,7 @@ void idt_init (
             .offset_high = offset >> 32,
         };
     }
+    idt[USER_SYSCALL_VECTOR].flags = INTERRUPT_GATE | 0x60;
     idt[8].ist = 1;  // Double fault
     idt[2].ist = 2;  // Non-maskable interrupt
     idt[18].ist = 3; // Machine check
@@ -102,11 +106,20 @@ void irq_set_handler (
 )
 {
     if (irq < 16)
+    {
         irq_handlers[irq] = handler;
+    }
+}
+
+void idt_set_kernel_stack (
+    uintptr_t top
+)
+{
+    tss.rsp[0] = top ? top : (uintptr_t)stack_top;
 }
 
 void interrupt_dispatch (
-    const interrupt_frame_t *frame
+    interrupt_frame_t *frame
 )
 {
     if (frame->vector >= PIC_VECTOR &&
@@ -114,13 +127,34 @@ void interrupt_dispatch (
     {
         unsigned irq = frame->vector - PIC_VECTOR;
         if (pic_irq_spurious(irq))
+        {
             return;
+        }
         if (irq_handlers[irq])
+        {
             irq_handlers[irq]();
+        }
         pic_acknowledge(irq);
         return;
     }
 
+    if (frame->vector == 0xFF)
+    {
+        return; // Reserved for an APIC spurious interrupt.
+    }
+
+    uint64_t fault_address = 0;
+    if (frame->vector == 14)
+    {
+        __asm__ volatile("mov %%cr2, %0"
+                         : "=r"(fault_address));
+    }
+
+    if ((frame->cs & 3) == 3 &&
+        process_interrupt(frame, fault_address))
+    {
+        return;
+    }
     if (frame->vector == 3)
     {
         serial_write_string(
@@ -128,13 +162,6 @@ void interrupt_dispatch (
         );
         return;
     }
-    if (frame->vector == 0xFF)
-        return; // Reserved for an APIC spurious interrupt.
-
-    uint64_t fault_address = 0;
-    if (frame->vector == 14)
-        __asm__ volatile("mov %%cr2, %0"
-                         : "=r"(fault_address));
 
     serial_write_string("[ FAULT ] Vector ");
     serial_write_hex32(frame->vector);
@@ -153,5 +180,7 @@ void interrupt_dispatch (
 
     terminal_panic(frame->vector);
     for (;;)
+    {
         __asm__ volatile("cli; hlt");
+    }
 }

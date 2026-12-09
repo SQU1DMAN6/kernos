@@ -2,6 +2,7 @@
 #include "../../include/clock.h"
 #include "../../include/io.h"
 #include "../../include/keyboard_map.h"
+#include "../../include/process.h"
 #include "../../include/shell.h"
 #include "../../include/system.h"
 #include "../../include/terminal.h"
@@ -325,6 +326,10 @@ static void apply_key (
         return;
     }
     if (terminal_capture_key(control ? word_key(key) : key))
+    {
+        return;
+    }
+    if (process_input_key(control ? 0 : key))
     {
         return;
     }

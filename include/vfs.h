@@ -95,6 +95,10 @@ int vfs_remove (const char *path, fs_type_t type);
 int vfs_rename (const char *from, const char *to);
 int vfs_open (const char *path, unsigned flags);
 int64_t vfs_read (int fd, void *buffer, size_t size);
+int64_t vfs_read_at (int fd,
+                     uint64_t offset,
+                     void *buffer,
+                     size_t size);
 int64_t vfs_write (int fd, const void *buffer, size_t size);
 int vfs_close (int fd);
 

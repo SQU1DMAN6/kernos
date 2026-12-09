@@ -2,20 +2,22 @@
 #include "include/block.h"
 #include "include/boot.h"
 #include "include/clock.h"
+#include "include/exec_path.h"
 #include "include/framebuffer.h"
 #include "include/idt.h"
 #include "include/keyboard.h"
-#include "include/kvim.h"
 #include "include/memory.h"
 #include "include/paging.h"
 #include "include/pci.h"
 #include "include/pic.h"
 #include "include/pmm.h"
+#include "include/runtime.h"
 #include "include/serial.h"
 #include "include/shell.h"
 #include "include/storage.h"
 #include "include/terminal.h"
 #include "include/timer.h"
+#include "include/version.h"
 #include "include/vfs.h"
 #include "include/xhci.h"
 
@@ -39,7 +41,9 @@ static _Noreturn void halt (
 )
 {
     for (;;)
+    {
         __asm__ volatile("cli; hlt" ::: "memory");
+    }
 }
 
 static _Noreturn void boot_error (
@@ -60,7 +64,9 @@ static framebuffer_mode_t boot_framebuffer (
         (const void *)boot_find(info, MB_FRAMEBUFFER);
     if (!fb || fb->header.size < sizeof(*fb) ||
         fb->type != MB_FRAMEBUFFER_RGB)
+    {
         boot_error("No direct RGB framebuffer from GRUB");
+    }
 
     return (framebuffer_mode_t){
         .physical_address = fb->address,
@@ -107,17 +113,23 @@ void kmain (
     boot_info_t boot;
     if (magic != MULTIBOOT2_MAGIC ||
         !boot_info_open(&boot, mb_address))
+    {
         boot_error("Invalid Multiboot2 handover");
+    }
 
     framebuffer_mode_t mode = boot_framebuffer(&boot);
     uint64_t size = framebuffer_size(&mode);
 
     if (!size)
+    {
         boot_error("Invalid framebuffer mode");
+    }
     if (!pmm_init(&boot, mode.physical_address, size))
+    {
         boot_error(
             "Invalid or unavailable physical memory map"
         );
+    }
 
     serial_write_string("[ BOOT ] Free physical pages ");
     serial_write_hex64(pmm_available_pages());
@@ -134,14 +146,19 @@ void kmain (
     serial_write_char('\n');
 
     if (!framebuffer_init(&mode))
+    {
         boot_error("Unmappable framebuffer");
+    }
 
     if (!terminal_init())
+    {
         boot_error(
             "Framebuffer too small for the terminal"
         );
+    }
 
-    kprint("Booting Kernos 0.7.6 in x86_64 long mode\n");
+    kprint("Booting Kernos " KERNOS_VERSION
+           " in x86_64 long mode\n");
     render_terminal();
     serial_write_string(
         "[ BOOT ] First terminal frame drawn\n"
@@ -158,10 +175,14 @@ void kmain (
     }
 
     if (!heap_init())
+    {
         boot_error("Could not reserve the kernel heap");
+    }
 
     if (vfs_init() < 0)
+    {
         boot_error("Could not mount RAM filesystem");
+    }
     kprint("[  OK  ] Physical memory, heap and RAM file "
            "system\n");
 
@@ -197,44 +218,83 @@ void kmain (
         pic_unmask(1);
     }
     if (poll_keyboard)
+    {
         clock_init();
+    }
     if (!firmware_keyboard)
+    {
         serial_write_string(
             "[ BOOT ] ACPI reports no i8042 controller\n"
         );
+    }
     if (force_keyboard_poll)
+    {
         serial_write_string(
             "[ BOOT ] i8042 diagnostic probe requested\n"
         );
+    }
     serial_write_string(
         keyboard ? "[ BOOT ] i8042 input enabled\n"
                  : "[ BOOT ] i8042 input unavailable\n"
     );
     if (poll_keyboard)
+    {
         serial_write_string(
             "[ BOOT ] i8042 polling enabled\n"
         );
+    }
 
     unsigned usb_hosts = xhci_init();
     keyboard_set_polling(poll_keyboard, usb_hosts);
+    if (boot_has_option(&boot, "runtime"))
+    {
+        int status = runtime_import(&boot);
+        if (!status)
+        {
+            kprint(
+                "[  OK  ] Runtime files verified in RAM:/\n"
+            );
+            serial_write_string(
+                "[ RUNTIME ] RAM files verified\n"
+            );
+            exec_mount_path(VFS_RAM);
+        }
+        else
+        {
+            kprint("[ WARN ] Runtime import failed. ");
+            kprint(sys_error(status));
+            kprintln();
+            serial_write_string(
+                "[ RUNTIME ] Import failed status "
+            );
+            serial_write_hex32(status);
+            serial_write_char('\n');
+        }
+    }
     terminal_expand_history();
     if (poll_keyboard)
-        kprint("[  OK  ] PS/2 keyboard enabled (IRQ and "
-               "polling)\n");
+    {
+        kprint("[  OK  ] PS/2 keyboard enabled\n");
+    }
     else if (keyboard)
+    {
         kprint(
             "[  OK  ] Timer and PS/2 keyboard enabled\n"
         );
+    }
     else if (usb_hosts)
+    {
         kprint("[ INFO ] PS/2 unavailable; scanning for "
                "USB keyboards\n");
+    }
     else
+    {
         kprint("[ INFO ] No usable PS/2 or USB keyboard "
                "controller\n");
-    kprint(
-        "\nWelcome to Kernos 0.7.6, written by Quan Thai\n"
-        "Type 'help' for info on commands.\n\n"
-    );
+    }
+    kprint("\nWelcome to Kernos " KERNOS_VERSION
+           ", written by Quan Thai\n"
+           "Type 'help' for info on commands.\n\n");
     shell_prompt();
     render_terminal();
     serial_write_string("[ BOOT ] Shell prompt drawn\n");
@@ -244,7 +304,6 @@ void kmain (
     {
         int polling = keyboard_poll_sources();
         keyboard_process();
-        kvim_poll();
         uint64_t tick = timer_ticks;
         render_terminal();
 
@@ -253,8 +312,12 @@ void kmain (
         __asm__ volatile("cli" ::: "memory");
         if (!polling && !keyboard_pending() &&
             timer_ticks == tick)
+        {
             __asm__ volatile("sti; hlt" ::: "memory");
+        }
         else
+        {
             __asm__ volatile("sti; pause" ::: "memory");
+        }
     }
 }

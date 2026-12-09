@@ -2,8 +2,12 @@
 */*.o
 iso
 kernos.iso
-/doc/
+/doc/*
 /build/
 /compile_commands.json
-/tests/
+/tests/*
 /.cache/
+**/__pycache__
+
+/.flash-programs
+/flash/**/*.elf

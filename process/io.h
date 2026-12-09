@@ -1,0 +1,24 @@
+#ifndef KERNOS_PROCESS_IO_H
+#define KERNOS_PROCESS_IO_H
+
+#include "../include/paging.h"
+
+typedef struct
+{
+    int files[8]; // Kernel descriptors plus one.
+    int alternate;
+} user_io_t;
+
+int user_buffer (const vm_space_t *space,
+                 uintptr_t address,
+                 size_t size,
+                 unsigned flags);
+int64_t user_io_call (user_io_t *io,
+                      const vm_space_t *space,
+                      uint64_t call,
+                      uintptr_t a,
+                      uintptr_t b,
+                      uintptr_t c);
+void user_io_close (user_io_t *io);
+
+#endif

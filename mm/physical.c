@@ -31,26 +31,50 @@ struct map_entry
     uint32_t reserved;
 };
 
-struct module_tag
-{
-    mb_tag_t header;
-    uint32_t start;
-    uint32_t end;
-};
-
 extern char __kernel_start[], __kernel_end[];
 static range_list_t available;
 static range_list_t managed;
+static uint8_t *allocated;
+static uint64_t free_pages, managed_pages;
+
+static int page_allocated (
+    uint64_t index
+)
+{
+    return (allocated[index / 8] >> (index % 8)) & 1;
+}
+
+static void set_allocated (
+    uint64_t index, uint64_t pages, int in_use
+)
+{
+    for (; pages; pages--, index++)
+    {
+        uint8_t mask = 1U << (index % 8);
+        if (in_use)
+        {
+            allocated[index / 8] |= mask;
+        }
+        else
+        {
+            allocated[index / 8] &= ~mask;
+        }
+    }
+}
 
 static int insert (
     range_list_t *list, size_t at, range_t range
 )
 {
     if (list->count == MAX_RANGES)
+    {
         return 0;
+    }
 
     for (size_t i = list->count; i > at; i--)
+    {
         list->ranges[i] = list->ranges[i - 1];
+    }
     list->ranges[at] = range;
     list->count++;
     return 1;
@@ -61,7 +85,9 @@ static void erase (
 )
 {
     for (size_t i = at + 1; i < list->count; i++)
+    {
         list->ranges[i - 1] = list->ranges[i];
+    }
     list->count--;
 }
 
@@ -72,15 +98,21 @@ static int add_range (
     size_t i = 0;
     while (i < list->count &&
            list->ranges[i].end < range.start)
+    {
         i++;
+    }
     while (i < list->count &&
            list->ranges[i].start <= range.end)
     {
         range_t existing = list->ranges[i];
         if (existing.start < range.start)
+        {
             range.start = existing.start;
+        }
         if (existing.end > range.end)
+        {
             range.end = existing.end;
+        }
         erase(list, i);
     }
     return insert(list, i, range);
@@ -92,9 +124,13 @@ static int reserve (
 {
     uint64_t limit = physical_address_limit();
     if (start >= end || start >= limit)
+    {
         return 1;
+    }
     if (end > limit)
+    {
         end = limit;
+    }
     start &= ~(PAGE_SIZE - 1);
     end = (end + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
 
@@ -102,7 +138,9 @@ static int reserve (
     {
         range_t *range = &available.ranges[i];
         if (range->start >= end)
+        {
             break;
+        }
         if (range->end <= start)
         {
             i++;
@@ -111,7 +149,9 @@ static int reserve (
         if (start > range->start && end < range->end)
         {
             if (available.count == MAX_RANGES)
+            {
                 return 0;
+            }
             range_t suffix = {end, range->end};
             range->end = start;
             return insert(&available, i + 1, suffix);
@@ -122,9 +162,13 @@ static int reserve (
             continue;
         }
         if (start <= range->start)
+        {
             range->start = end;
+        }
         else
+        {
             range->end = start;
+        }
         i++;
     }
     return 1;
@@ -142,7 +186,9 @@ int pmm_init (
         map->entry_version ||
         map->entry_size < sizeof(struct map_entry) ||
         (map->header.size - sizeof(*map)) % map->entry_size)
+    {
         return 0;
+    }
 
     uint64_t limit = physical_address_limit();
     available.count = 0;
@@ -156,7 +202,9 @@ int pmm_init (
                 (const void *)((const uint8_t *)map +
                                offset);
             if (!entry->length || entry->address >= limit)
+            {
                 continue;
+            }
             uint64_t end =
                 entry->address +
                 (entry->length < limit - entry->address
@@ -171,11 +219,15 @@ int pmm_init (
                 if (start < end &&
                     !add_range(&available,
                                (range_t){start, end}))
+                {
                     return 0;
+                }
             }
             if (entry->type != AVAILABLE && pass == 1 &&
                 !reserve(entry->address, end))
+            {
                 return 0;
+            }
         }
     }
 
@@ -188,47 +240,112 @@ int pmm_init (
          (device_size > UINT64_MAX - device_base ||
           !reserve(device_base,
                    device_base + device_size))))
+    {
         return 0;
+    }
 
     for (const mb_tag_t *tag = boot_next(boot, 0); tag;
          tag = boot_next(boot, tag))
     {
         if (tag->type != MB_MODULE)
+        {
             continue;
-        const struct module_tag *module = (const void *)tag;
+        }
+        const boot_module_t *module = (const void *)tag;
         if (tag->size < sizeof(*module) ||
             module->end < module->start ||
             !reserve(module->start, module->end))
+        {
             return 0;
+        }
     }
-    managed = available;
-    return managed.count != 0;
+    // Keep compact allocation bits for managed RAM only.
+    uint64_t pages = 0;
+    for (size_t i = 0; i < available.count; i++)
+    {
+        pages += (available.ranges[i].end -
+                  available.ranges[i].start) /
+                 PAGE_SIZE;
+    }
+    uint64_t bytes = (pages + 7) / 8;
+    uint64_t bitmap_size =
+        (bytes + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    for (size_t i = 0; i < available.count; i++)
+    {
+        range_t range = available.ranges[i];
+        uint64_t end = range.end < BOOT_IDENTITY_LIMIT
+                           ? range.end
+                           : BOOT_IDENTITY_LIMIT;
+        if (end <= range.start ||
+            end - range.start < bitmap_size)
+        {
+            continue;
+        }
+        if (!reserve(range.start,
+                     range.start + bitmap_size))
+        {
+            return 0;
+        }
+        allocated = (void *)(uintptr_t)range.start;
+        for (size_t j = 0; j < bytes; j++)
+        {
+            allocated[j] = 0;
+        }
+        managed = available;
+        managed_pages = pages - bitmap_size / PAGE_SIZE;
+        free_pages = managed_pages;
+        return free_pages != 0;
+    }
+    return 0;
 }
 
 uint64_t pmm_alloc (
     size_t pages, uint64_t limit
 )
 {
-    if (!pages || pages > UINT64_MAX / PAGE_SIZE)
+    if (!pages || pages > free_pages)
+    {
         return 0;
-    uint64_t size = pages * PAGE_SIZE;
+    }
     limit &= ~(PAGE_SIZE - 1);
 
-    // Prefer high memory for unrestricted allocations,
-    // preserving low pages for objects addressed through
-    // the bootstrap identity map.
-    for (size_t i = available.count; i > 0; i--)
+    // Prefer high memory for unrestricted allocations.
+    uint64_t base = managed_pages;
+    for (size_t i = managed.count; i > 0; i--)
     {
-        range_t *range = &available.ranges[i - 1];
+        range_t range = managed.ranges[i - 1];
+        base -= (range.end - range.start) / PAGE_SIZE;
         uint64_t end =
-            range->end < limit ? range->end : limit;
-        if (end <= range->start ||
-            end - range->start < size)
+            range.end < limit ? range.end : limit;
+        if (end <= range.start)
+        {
             continue;
-        uint64_t address = end - size;
-        if (!reserve(address, end))
-            return 0;
-        return address;
+        }
+        size_t run = 0;
+        uint64_t capacity = (end - range.start) / PAGE_SIZE;
+        for (uint64_t j = capacity; j; j--)
+        {
+            if (j + run < pages)
+            {
+                break;
+            }
+            if (!run && j >= 8 && (base + j) % 8 == 0 &&
+                allocated[(base + j) / 8 - 1] == 0xFF)
+            {
+                j -= 7;
+                continue;
+            }
+            if (page_allocated(base + j - 1))
+            {
+                run = 0;
+            }
+            else if (++run == pages)
+            {
+                set_allocated(base + j - 1, pages, 1);
+                free_pages -= pages;
+                return range.start + (j - 1) * PAGE_SIZE;
+            }
+        }
     }
     return 0;
 }
@@ -239,22 +356,30 @@ int pmm_free (
 {
     if (!pages || (address & (PAGE_SIZE - 1)) ||
         pages > (UINT64_MAX - address) / PAGE_SIZE)
+    {
         return 0;
+    }
     uint64_t end = address + pages * PAGE_SIZE;
-
+    uint64_t base = 0;
     for (size_t i = 0; i < managed.count; i++)
     {
         range_t range = managed.ranges[i];
-        if (address < range.start || end > range.end)
-            continue;
-        for (size_t j = 0; j < available.count; j++)
+        if (address >= range.start && end <= range.end)
         {
-            range_t free = available.ranges[j];
-            if (address < free.end && end > free.start)
-                return 0;
+            uint64_t first =
+                base + (address - range.start) / PAGE_SIZE;
+            for (size_t j = 0; j < pages; j++)
+            {
+                if (!page_allocated(first + j))
+                {
+                    return 0;
+                }
+            }
+            set_allocated(first, pages, 0);
+            free_pages += pages;
+            return 1;
         }
-        return add_range(&available,
-                         (range_t){address, end});
+        base += (range.end - range.start) / PAGE_SIZE;
     }
     return 0;
 }
@@ -263,10 +388,5 @@ uint64_t pmm_available_pages (
     void
 )
 {
-    uint64_t pages = 0;
-    for (size_t i = 0; i < available.count; i++)
-        pages += (available.ranges[i].end -
-                  available.ranges[i].start) /
-                 PAGE_SIZE;
-    return pages;
+    return free_pages;
 }

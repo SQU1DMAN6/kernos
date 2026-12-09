@@ -25,6 +25,13 @@ typedef struct
     size_t size;
 } boot_info_t;
 
+typedef struct
+{
+    mb_tag_t header;
+    uint32_t start, end;
+    char command[];
+} boot_module_t;
+
 int boot_info_open (boot_info_t *info, uint32_t address);
 const mb_tag_t *boot_next (const boot_info_t *info,
                            const mb_tag_t *tag);

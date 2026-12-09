@@ -1,10 +1,8 @@
-#include "../include/kvim.h"
-#include "../include/file_ops.h"
-#include "../include/memory.h"
-#include "../include/status.h"
-#include "../include/string.h"
-#include "../include/system.h"
-#include "../include/word_edit.h"
+#include "../../include/status.h"
+#include "../../include/string.h"
+#include "../../include/user_services.h"
+#include "../../include/word_edit.h"
+#include "../kernos.h"
 
 #define EDITOR_LIMIT (128 * 1024)
 #define ESCAPE 27
@@ -20,15 +18,17 @@ typedef struct
 {
     char path[FS_MAX_PATH], command[FS_MAX_PATH],
         message[96];
-    char *text, *screen;
-    size_t size, capacity, cursor, goal, command_length;
+    char text[EDITOR_LIMIT], encoded[EDITOR_LIMIT];
+    char screen[TERMINAL_COLUMNS_LIMIT *
+                TERMINAL_ROWS_LIMIT];
+    size_t size, cursor, goal, command_length;
     unsigned columns, rows, top, left;
     mode_t mode;
     char prefix;
     int modified, existing, readonly, crlf;
 } editor_t;
 
-static editor_t *active;
+static editor_t editor;
 
 static const char *basename (
     const char *path
@@ -64,38 +64,6 @@ static void message (
         }
     }
     e->message[length] = 0;
-}
-
-static int reserve (
-    editor_t *e, size_t size
-)
-{
-    if (size > EDITOR_LIMIT)
-    {
-        return K_NOSPACE;
-    }
-    if (size <= e->capacity)
-    {
-        return 0;
-    }
-    size_t capacity = e->capacity ? e->capacity : 512;
-    while (capacity < size)
-    {
-        capacity *= 2;
-    }
-    char *text = kmalloc(capacity);
-    if (!text)
-    {
-        return K_NOMEM;
-    }
-    if (e->size)
-    {
-        memcpy(text, e->text, e->size);
-    }
-    kfree(e->text);
-    e->text = text;
-    e->capacity = capacity;
-    return 0;
 }
 
 static size_t start_of_line (
@@ -199,10 +167,9 @@ static int insert (
     editor_t *e, char c
 )
 {
-    int status = reserve(e, e->size + 1);
-    if (status < 0)
+    if (e->size == sizeof(e->text))
     {
-        return status;
+        return K_NOSPACE;
     }
     memmove(e->text + e->cursor + 1,
             e->text + e->cursor,
@@ -288,8 +255,10 @@ static int load (
     editor_t *e
 )
 {
-    fs_info_t info;
-    int status = sys_stat(e->path, &info);
+    fs_info_t info = {0};
+    int status = kernos_call(
+        USER_FILE_STAT, (uintptr_t)e->path, &info, 0
+    );
     if (status == K_NOENT)
     {
         return 0;
@@ -307,25 +276,31 @@ static int load (
         return K_NOSPACE;
     }
 
-    status = reserve(e, info.size);
-    if (status < 0)
-    {
-        return status;
-    }
-    int fd = sys_open(e->path, VFS_READ);
+    int fd = kernos_call(
+        USER_FILE_OPEN, (uintptr_t)e->path, 0, 0
+    );
     if (fd < 0)
     {
         return fd;
     }
-    int64_t count = sys_read(fd, e->text, info.size);
-    status = sys_close(fd);
-    if (count < 0 || (uint64_t)count != info.size)
+    size_t count = 0;
+    while (count < info.size)
     {
-        return count < 0 ? count : K_IO;
+        int64_t read = kernos_call(USER_FILE_READ,
+                                   fd,
+                                   e->text + count,
+                                   info.size - count);
+        if (read <= 0)
+        {
+            status = read < 0 ? (int)read : K_IO;
+            break;
+        }
+        count += read;
     }
-    if (status < 0)
+    int closed = kernos_call(USER_FILE_CLOSE, fd, 0, 0);
+    if (status < 0 || closed < 0)
     {
-        return status;
+        return status < 0 ? status : closed;
     }
 
     unsigned dos = 0, lf = 0;
@@ -369,7 +344,8 @@ static int save (
 )
 {
     char target[FS_MAX_PATH];
-    int status = sys_path(name, target, 1);
+    int status =
+        kernos_call(USER_PATH, (uintptr_t)name, target, 1);
     if (status < 0)
     {
         return status;
@@ -387,11 +363,7 @@ static int save (
         {
             return K_NOSPACE;
         }
-        encoded = kmalloc(size);
-        if (!encoded)
-        {
-            return K_NOMEM;
-        }
+        encoded = e->encoded;
         char *out = encoded;
         for (size_t i = 0; i < e->size; i++)
         {
@@ -402,13 +374,14 @@ static int save (
             *out++ = e->text[i];
         }
     }
-    status =
-        file_save(target,
-                  encoded ? encoded : e->text,
-                  size,
-                  e->existing && strcmp(target, e->path),
-                  issue);
-    kfree(encoded);
+    user_save_request_t request = {
+        .data = encoded ? encoded : e->text,
+        .size = size,
+        .replace = e->existing && strcmp(target, e->path)};
+    status = kernos_call(USER_FILE_SAVE,
+                         (uintptr_t)target,
+                         &request,
+                         (uintptr_t)issue);
     if (!status)
     {
         strcpy(e->path, target);
@@ -533,9 +506,11 @@ static void draw_document (
                         ? e->message
                         : "i insert  :w save  :q quit");
     }
-    sys_terminal_present(e->screen,
-                         e->rows * e->columns,
-                         &caret);
+    kernos_call(USER_TERMINAL_PRESENT,
+                (uintptr_t)e->screen,
+                (const void *)(uintptr_t)(e->rows *
+                                          e->columns),
+                (uintptr_t)&caret);
 }
 
 static int command (
@@ -755,105 +730,93 @@ static void normal_key (
     navigate(e, key);
 }
 
-static void release (
-    editor_t *e
+static int fail (
+    int status
 )
 {
-    kfree(e->text);
-    kfree(e->screen);
-    kfree(e);
+    const char *error = sys_error(status);
+    kernos_call(KERNOS_WRITE, 2, error, strlen(error));
+    kernos_call(KERNOS_WRITE, 2, "\n", 1);
+    return 1;
 }
 
-int kvim_start (
-    const char *path
+int main (
+    int argc, char **argv
 )
 {
-    if (active)
+    if (argc != 2)
     {
-        return K_BUSY;
+        return fail(K_INVALID);
     }
     terminal_state_t state;
-    int status = sys_terminal_get_state(&state);
+    int status = kernos_call(
+        USER_TERMINAL_STATE, (uintptr_t)&state, 0, 0
+    );
     if (status < 0)
     {
-        return status;
+        return fail(status);
     }
-    if (state.columns < 12 || state.rows < 4)
+    if (state.columns < 12 || state.rows < 4 ||
+        state.columns > TERMINAL_COLUMNS_LIMIT ||
+        state.rows > TERMINAL_ROWS_LIMIT)
     {
-        return K_UNSUPPORTED;
+        return fail(K_UNSUPPORTED);
     }
 
-    editor_t *e = kmalloc(sizeof(*e));
-    if (!e)
-    {
-        return K_NOMEM;
-    }
-    *e = (editor_t){.columns = state.columns,
-                    .rows = state.rows,
-                    .goal = SIZE_MAX};
-    status = sys_path(path, e->path, 1);
+    editor_t *e = &editor;
+    e->columns = state.columns;
+    e->rows = state.rows;
+    e->goal = SIZE_MAX;
+    status = kernos_call(
+        USER_PATH, (uintptr_t)argv[1], e->path, 1
+    );
     if (!status)
     {
         status = load(e);
     }
     if (!status)
     {
-        e->screen = kmalloc(state.columns * state.rows);
-        if (!e->screen)
-        {
-            status = K_NOMEM;
-        }
-    }
-    if (!status)
-    {
-        status = sys_terminal_alternate(1);
+        status =
+            kernos_call(USER_TERMINAL_ALTERNATE, 1, 0, 0);
     }
     if (status < 0)
     {
-        release(e);
-        return status;
+        return fail(status);
     }
-    active = e;
     draw_document(e);
-    return 0;
-}
-
-void kvim_poll (
-    void
-)
-{
-    editor_t *e = active;
-    if (!e)
+    for (;;)
     {
-        return;
-    }
-    int key = sys_terminal_key();
-    if (key < 0)
-    {
-        return;
-    }
-    do
-    {
-        e->message[0] = 0;
-        if (e->mode == COMMAND)
+        int key = kernos_call(USER_TERMINAL_KEY, 0, 0, 0);
+        if (key == K_AGAIN)
         {
-            if (command_key(e, key))
+            __asm__ volatile("pause");
+            continue;
+        }
+        if (key < 0)
+        {
+            kernos_call(USER_TERMINAL_ALTERNATE, 0, 0, 0);
+            return fail(key);
+        }
+        do
+        {
+            e->message[0] = 0;
+            if (e->mode == COMMAND)
             {
-                sys_terminal_alternate(0);
-                active = 0;
-                release(e);
-                return;
+                if (command_key(e, key))
+                {
+                    return 0;
+                }
             }
-        }
-        else if (e->mode == INSERT)
-        {
-            insert_key(e, key);
-        }
-        else
-        {
-            normal_key(e, key);
-        }
-        key = sys_terminal_key();
-    } while (key >= 0);
-    draw_document(e);
+            else if (e->mode == INSERT)
+            {
+                insert_key(e, key);
+            }
+            else
+            {
+                normal_key(e, key);
+            }
+            key = kernos_call(USER_TERMINAL_KEY, 0, 0, 0);
+        } while (key >= 0);
+        draw_document(e);
+    }
 }

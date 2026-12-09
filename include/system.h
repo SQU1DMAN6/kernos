@@ -1,12 +1,11 @@
 #ifndef KERNOS_SYSTEM_H
 #define KERNOS_SYSTEM_H
 
+#include "status.h"
 #include "storage.h"
 #include "vfs.h"
 
-// The in-kernel dispatcher takes three machine-word
-// arguments and returns a signed result. Pointer validation
-// for a future user-space gate belongs there.
+// The in-kernel dispatcher accepts trusted kernel pointers.
 enum syscall_number
 {
     SYS_OPEN = 1,
@@ -44,6 +43,9 @@ typedef enum
     TERMINAL_FONT_8X16 = 16,
     TERMINAL_FONT_16X32 = 32
 } terminal_font_t;
+
+#define TERMINAL_COLUMNS_LIMIT 512
+#define TERMINAL_ROWS_LIMIT 256
 
 // Text and common control keys use their usual byte values.
 enum terminal_key
@@ -121,6 +123,5 @@ int sys_terminal_present (const char *cells,
                           size_t count,
                           const terminal_cursor_t *cursor);
 int sys_terminal_key (void);
-const char *sys_error (int status);
 
 #endif

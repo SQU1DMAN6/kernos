@@ -1,3 +1,4 @@
+#include "../include/ramfs.h"
 #include "../include/memory.h"
 #include "../include/status.h"
 #include "../include/string.h"
@@ -262,4 +263,33 @@ int ramfs_init (
                                  0,
                                  0};
     return vfs_mount(VFS_RAM, &ops, 0, 0);
+}
+
+size_t ramfs_node_cost (
+    void
+)
+{
+    return heap_allocation_cost(sizeof(node_t));
+}
+
+static void discard_nodes (
+    node_t *node
+)
+{
+    while (node)
+    {
+        node_t *next = node->next;
+        discard_nodes(node->children);
+        kfree(node->data);
+        kfree(node);
+        node = next;
+    }
+}
+
+void ramfs_discard_boot_files (
+    void
+)
+{
+    discard_nodes(root.children);
+    root.children = 0;
 }

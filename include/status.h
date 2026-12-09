@@ -25,4 +25,6 @@ enum
     K_AGAIN = -18
 };
 
+const char *sys_error (int status);
+
 #endif

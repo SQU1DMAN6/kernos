@@ -125,3 +125,33 @@ size_t heap_free (
     }
     return free;
 }
+
+size_t heap_allocation_cost (
+    size_t size
+)
+{
+    if (!size ||
+        size > KERNEL_HEAP_SIZE - sizeof(heap_block_t))
+    {
+        return 0;
+    }
+    return ((size + HEAP_ALIGNMENT - 1) &
+            ~(size_t)(HEAP_ALIGNMENT - 1)) +
+           sizeof(heap_block_t);
+}
+
+size_t heap_largest_free (
+    void
+)
+{
+    size_t largest = 0;
+    for (heap_block_t *block = heap_head; block;
+         block = block->next)
+    {
+        if (block->free && block->size > largest)
+        {
+            largest = block->size;
+        }
+    }
+    return largest;
+}

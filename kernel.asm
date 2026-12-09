@@ -5,6 +5,8 @@ bits 32
 
 %define CODE64 0x08
 %define DATA64 0x10
+%define USER_DATA 0x2b
+%define USER_CODE 0x33
 
 section .multiboot alloc align=8
 header_start:
@@ -78,7 +80,8 @@ _start:
     jb .first_table
 
     mov eax, cr4
-    and eax, ~(1 << 12) ; Four-level paging right here
+    ; Four-level paging and supervisor-only FS/GS base access.
+    and eax, ~((1 << 12) | (1 << 16))
 
     ; PAE so you can get bigger address space meaning more physical memory
     or eax, 1 << 5
@@ -117,6 +120,53 @@ long_entry:
 .halt:
     hlt
     jmp .halt
+
+; SysV kernel arguments: user RIP and RSP. The caller
+; has disabled interrupts before changing stacks.
+global arch_enter_user
+arch_enter_user:
+    push rbp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov [rel user_return_stack], rsp
+
+    push qword USER_DATA
+    push rsi
+    push qword 0x202
+    push qword USER_CODE
+    push rdi
+    xor eax, eax
+    xor ebx, ebx
+    xor ecx, ecx
+    xor edx, edx
+    xor ebp, ebp
+    xor esi, esi
+    xor edi, edi
+    xor r8d, r8d
+    xor r9d, r9d
+    xor r10d, r10d
+    xor r11d, r11d
+    xor r12d, r12d
+    xor r13d, r13d
+    xor r14d, r14d
+    xor r15d, r15d
+    iretq
+
+; Called on the process stack with interrupts disabled.
+; Continue the original kernel call with its own stack.
+global arch_leave_user
+arch_leave_user:
+    mov rsp, [rel user_return_stack]
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
 
 extern interrupt_dispatch
 
@@ -175,7 +225,46 @@ interrupt_common:
     add rsp, 16
     iretq
 
+; Position-independent snippets copied to a private text
+; page by the protection self-test.
+global user_probe_start, user_probe_end, user_probe_entries
+user_probe_start:
+.ok:
+    mov eax, 4
+    int 0x80
+    test rax, rax
+    jz .failed
+    mov edi, 23
+    mov eax, 3
+    int 0x80
+.failed:
+    ud2
+.supervisor:
+    mov eax, 0x100000
+    mov al, [rax]
+    ud2
+.readonly:
+    mov rax, (1 << 39) + 0x201000
+    mov byte [rax], 0
+    ud2
+.noexecute:
+    mov rax, (1 << 39) + 0x201000
+    jmp rax
+.guard:
+    mov rax, (2 << 39) - 0x11000
+    mov byte [rax], 0
+    ud2
+user_probe_end:
+
 section .rodata
+align 8
+user_probe_entries:
+    dq user_probe_start.ok - user_probe_start
+    dq user_probe_start.supervisor - user_probe_start
+    dq user_probe_start.readonly - user_probe_start
+    dq user_probe_start.noexecute - user_probe_start
+    dq user_probe_start.guard - user_probe_start
+
 global interrupt_stubs
 align 8
 interrupt_stubs:
@@ -197,6 +286,8 @@ gdt:
     dq 0x00209B0000000000 ; Ring 0, 64-bit code, accessed
     dq 0x0000930000000000 ; Ring 0, writable data, accessed
     dq 0, 0               ; 64-bit TSS descriptor
+    dq 0x0000F30000000000 ; Ring 3, writable data, accessed
+    dq 0x0020FB0000000000 ; Ring 3, 64-bit code, accessed
 gdt_end:
 
 section .bss align=4096
@@ -210,5 +301,6 @@ boot_pt:   resq 512
 alignb 16
 stack_bottom: resb 32768
 stack_top:
+user_return_stack: resq 1
 
 section .note.GNU-stack noalloc noexec nowrite progbits

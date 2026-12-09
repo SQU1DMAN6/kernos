@@ -4,6 +4,7 @@
 
 #define PAGE_PRESENT 1ULL
 #define PAGE_WRITABLE 2ULL
+#define PAGE_USER 4ULL
 #define PAGE_DEVICE 0x18ULL
 #define PAGE_LARGE 0x80ULL
 #define PAGE_PAT 0x80ULL
@@ -16,10 +17,13 @@
 #define CR0_CACHE_DISABLE (1ULL << 30)
 #define CR0_NOT_WRITE_THROUGH (1ULL << 29)
 #define MAPPING_BASE 0xFFFF800000000000ULL
-#define MAPPING_LIMIT 0xFFFFC00000000000ULL
+#define MAPPING_LIMIT (MAPPING_BASE + VM_USER_BASE)
 
 extern uint64_t boot_pml4[512];
 extern uint64_t boot_pd[2048];
+static uint64_t shared_devices[512]
+    __attribute__((aligned(4096)));
+static uint64_t *active_root = boot_pml4;
 static uintptr_t next_mapping = MAPPING_BASE;
 static uint64_t address_limit;
 static uint64_t data_flags;
@@ -87,6 +91,8 @@ void paging_init (
         }
     }
     address_limit = 1ULL << bits;
+    boot_pml4[256] = (uintptr_t)shared_devices |
+                     PAGE_PRESENT | PAGE_WRITABLE;
     if (__get_cpuid(0x80000001, &eax, &ebx, &ecx, &edx) &&
         (edx & (1U << 20)))
     {
@@ -116,10 +122,9 @@ uint64_t physical_address_limit (
 }
 
 static uint64_t *leaf_for (
-    uintptr_t virtual, int create
+    uint64_t *table, uintptr_t virtual, uint64_t create
 )
 {
-    uint64_t *table = boot_pml4;
     for (unsigned shift = 39; shift > 12; shift -= 9)
     {
         uint64_t *entry = &table[(virtual >> shift) & 511];
@@ -140,8 +145,13 @@ static uint64_t *leaf_for (
             {
                 fresh[i] = 0;
             }
-            *entry =
-                physical | PAGE_WRITABLE | PAGE_PRESENT;
+            *entry = physical | PAGE_WRITABLE |
+                     PAGE_PRESENT | create;
+        }
+        if ((*entry & PAGE_LARGE) ||
+            (create == PAGE_USER && !(*entry & PAGE_USER)))
+        {
+            return 0;
         }
         table = (void *)(uintptr_t)(*entry & PAGE_ADDRESS);
     }
@@ -175,7 +185,8 @@ static void *map_physical (
     for (; current < start + range;
          current += PAGE_SIZE, page += PAGE_SIZE)
     {
-        uint64_t *entry = leaf_for(current, 1);
+        uint64_t *entry =
+            leaf_for(boot_pml4, current, PAGE_PRESENT);
         if (!entry)
         {
             // The range has not been published. Retain
@@ -183,7 +194,7 @@ static void *map_physical (
             while (current > start)
             {
                 current -= PAGE_SIZE;
-                *leaf_for(current, 0) = 0;
+                *leaf_for(boot_pml4, current, 0) = 0;
             }
             return 0;
         }
@@ -285,7 +296,7 @@ void *vm_map_framebuffer (
              page < end;
              page += PAGE_SIZE)
         {
-            uint64_t *entry = leaf_for(page, 0);
+            uint64_t *entry = leaf_for(boot_pml4, page, 0);
             *entry = (*entry & ~(PAGE_DEVICE | PAGE_PAT)) |
                      framebuffer_flags;
         }
@@ -314,7 +325,7 @@ int vm_unmap (
     for (uintptr_t page = start; page < end;
          page += PAGE_SIZE)
     {
-        uint64_t *entry = leaf_for(page, 0);
+        uint64_t *entry = leaf_for(boot_pml4, page, 0);
         if (!entry || !(*entry & PAGE_PRESENT))
         {
             return 0;
@@ -323,7 +334,7 @@ int vm_unmap (
     for (uintptr_t page = start; page < end;
          page += PAGE_SIZE)
     {
-        *leaf_for(page, 0) = 0;
+        *leaf_for(boot_pml4, page, 0) = 0;
         __asm__ volatile("invlpg (%0)" ::"r"(page)
                          : "memory");
     }
@@ -332,4 +343,202 @@ int vm_unmap (
         next_mapping = start;
     }
     return 1;
+}
+
+int vm_nx_supported (
+    void
+)
+{
+    return data_flags != 0;
+}
+
+int vm_space_create (
+    vm_space_t *space
+)
+{
+    uint64_t physical = pmm_alloc(1, BOOT_IDENTITY_LIMIT);
+    if (!physical)
+    {
+        return 0;
+    }
+    space->root = (void *)(uintptr_t)physical;
+    for (unsigned i = 0; i < 512; i++)
+    {
+        space->root[i] = boot_pml4[i];
+    }
+    return 1;
+}
+
+void vm_space_activate (
+    const vm_space_t *space
+)
+{
+    active_root = space ? space->root : boot_pml4;
+    __asm__ volatile("mov %0, %%cr3" ::"r"(active_root)
+                     : "memory");
+}
+
+static void release_tree (
+    uint64_t physical, unsigned level
+)
+{
+    if (level)
+    {
+        uint64_t *table = (void *)(uintptr_t)physical;
+        for (unsigned i = 0; i < 512; i++)
+        {
+            if (table[i] & PAGE_PRESENT)
+            {
+                release_tree(table[i] & PAGE_ADDRESS,
+                             level - 1);
+            }
+        }
+    }
+    pmm_free(physical, 1);
+}
+
+int vm_space_destroy (
+    vm_space_t *space
+)
+{
+    if (!space->root || space->root == active_root)
+    {
+        return 0;
+    }
+    if (space->root[1] & PAGE_PRESENT)
+    {
+        release_tree(space->root[1] & PAGE_ADDRESS, 3);
+    }
+    pmm_free((uintptr_t)space->root, 1);
+    space->root = 0;
+    return 1;
+}
+
+static int valid_user_page (
+    const vm_space_t *space,
+    uintptr_t address,
+    unsigned flags
+)
+{
+    return space->root && address >= VM_USER_BASE &&
+           address < VM_USER_LIMIT &&
+           !(address & (PAGE_SIZE - 1)) &&
+           (flags == 0 || flags == VM_USER_WRITE ||
+            flags == VM_USER_EXEC);
+}
+
+static uint64_t user_flags (
+    unsigned flags
+)
+{
+    return PAGE_PRESENT | PAGE_USER |
+           ((flags & VM_USER_WRITE) ? PAGE_WRITABLE : 0) |
+           ((flags & VM_USER_EXEC) ? 0 : data_flags);
+}
+
+static void refresh_user_page (
+    const vm_space_t *space, uintptr_t address
+)
+{
+    if (active_root == space->root)
+    {
+        __asm__ volatile("invlpg (%0)" ::"r"(address)
+                         : "memory");
+    }
+}
+
+int vm_user_alloc (
+    vm_space_t *space, uintptr_t address, unsigned flags
+)
+{
+    if (!valid_user_page(space, address, flags))
+    {
+        return 0;
+    }
+    uint64_t *entry =
+        leaf_for(space->root, address, PAGE_USER);
+    if (!entry || *entry)
+    {
+        return 0;
+    }
+    uint64_t physical = pmm_alloc(1, BOOT_IDENTITY_LIMIT);
+    if (!physical)
+    {
+        return 0;
+    }
+    uint64_t *page = (void *)(uintptr_t)physical;
+    for (unsigned i = 0; i < PAGE_SIZE / sizeof(*page); i++)
+    {
+        page[i] = 0;
+    }
+    *entry = physical | user_flags(flags);
+    refresh_user_page(space, address);
+    return 1;
+}
+
+int vm_user_protect (
+    vm_space_t *space, uintptr_t address, unsigned flags
+)
+{
+    if (!valid_user_page(space, address, flags))
+    {
+        return 0;
+    }
+    uint64_t *entry = leaf_for(space->root, address, 0);
+    if (!entry || !(*entry & PAGE_PRESENT))
+    {
+        return 0;
+    }
+    *entry = (*entry & PAGE_ADDRESS) | user_flags(flags);
+    refresh_user_page(space, address);
+    return 1;
+}
+
+int vm_user_unmap (
+    vm_space_t *space, uintptr_t address
+)
+{
+    if (!valid_user_page(space, address, 0))
+    {
+        return 0;
+    }
+    uint64_t *entry = leaf_for(space->root, address, 0);
+    if (!entry || !(*entry & PAGE_PRESENT))
+    {
+        return 0;
+    }
+    uint64_t physical = *entry & PAGE_ADDRESS;
+    *entry = 0;
+    refresh_user_page(space, address);
+    return pmm_free(physical, 1);
+}
+
+void *vm_user_translate (
+    const vm_space_t *space,
+    uintptr_t address,
+    unsigned flags
+)
+{
+    if (!valid_user_page(space,
+                         address & ~(PAGE_SIZE - 1),
+                         flags))
+    {
+        return 0;
+    }
+    uint64_t *table = space->root;
+    uint64_t required =
+        PAGE_USER | PAGE_PRESENT |
+        ((flags & VM_USER_WRITE) ? PAGE_WRITABLE : 0);
+    for (int shift = 39; shift >= 12; shift -= 9)
+    {
+        uint64_t entry = table[(address >> shift) & 511];
+        if ((entry & required) != required ||
+            ((flags & VM_USER_EXEC) && (entry & PAGE_NX)) ||
+            (shift != 12 && (entry & PAGE_LARGE)))
+        {
+            return 0;
+        }
+        table = (void *)(uintptr_t)(entry & PAGE_ADDRESS);
+    }
+    return (uint8_t *)table + (address & (PAGE_SIZE - 1));
 }
