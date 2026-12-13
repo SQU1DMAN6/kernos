@@ -9,6 +9,7 @@
 #include "../include/terminal.h"
 #include "../include/timer.h"
 #include "io.h"
+#include "surface.h"
 
 #define KERNEL_STACK_PAGES 8
 #define PROCESS_INPUT_SIZE 128
@@ -34,6 +35,7 @@ typedef struct
     process_state_t state;
     process_result_t result;
     user_io_t io;
+    process_surfaces_t surfaces;
     char cwd[FS_MAX_PATH];
     uint8_t input[PROCESS_INPUT_SIZE];
     unsigned input_head, input_tail;
@@ -158,6 +160,7 @@ static void reap (
             .type = INPUT_RESET});
     }
     user_io_close(&task->io);
+    surface_close(&task->surfaces, &task->space);
     vm_space_destroy(&task->space);
     pmm_free(task->kernel_stack, KERNEL_STACK_PAGES);
     for (unsigned i = 0; i < PROCESS_LIMIT; i++)
@@ -529,6 +532,14 @@ int process_interrupt (
         case USER_YIELD:
             frame->rax = 0;
             process_preempt(frame);
+            return 1;
+        case USER_SURFACE:
+            frame->rax = surface_call(&current->surfaces,
+                                      &current->space,
+                                      current == foreground,
+                                      frame->rdi,
+                                      frame->rsi,
+                                      frame->rdx);
             return 1;
         case USER_FOCUS:
             frame->rax = focus_child(frame->rdi);

@@ -41,7 +41,7 @@ compile_commands.json: Makefile $(SOURCES) $(USER_SOURCES)
 	@printf '%s\n' $(SOURCES) $(USER_SOURCES) | python3 -c 'import json, os, sys; print(json.dumps([{"directory": os.getcwd(), "file": f, "command": "$(CC) " + ("$(USER_CFLAGS)" if f.startswith("user/") else "$(CFLAGS)") + " -c " + f} for f in sys.stdin.read().splitlines()], indent=2))' > $@
 
 clangd-check: compile_commands.json
-	@set -e; for file in $(SOURCES) $(USER_SOURCES) $(wildcard fs/*.h include/*.h user/*.h process/*.h); do \
+	@set -e; for file in $(SOURCES) $(USER_SOURCES) $(wildcard fs/*.h include/*.h user/*.h process/*.h user/lib/*.h); do \
 		printf 'clangd %s\n' "$$file"; \
 		clangd --tweaks=none --check="$$file" --compile-commands-dir=. --log=error; \
 	done
@@ -119,3 +119,14 @@ $(BUILD)/user/objects/%.o: %.c Makefile
 	$(CC) $(USER_CFLAGS) -MMD -MP -c $< -o $@
 
 -include $(shell test ! -d $(BUILD)/user/objects || find $(BUILD)/user/objects -name '*.d')
+
+$(BUILD)/graphics-framebuffer-%.o: tools/graphics_framebuffer.asm
+	mkdir -p $(dir $@)
+	nasm -DDEPTH=$* -f elf64 $< -o $@
+
+$(BUILD)/test-graphics-framebuffer-%: $(OBJECTS) $(BUILD)/graphics-framebuffer-%.o link.ld
+	$(LD) -m elf_x86_64 -T link.ld -e test_graphics_framebuffer $(filter %.o,$^) -o $@
+
+.PHONY: qemu-graphics-test
+qemu-graphics-test: iso $(BUILD)/test-graphics-framebuffer-15 $(BUILD)/test-graphics-framebuffer-32
+	python3 tools/qemu_092.py --output evidence/evidence-v0.9/0.9.2

@@ -13,3 +13,4 @@
 "apps/tests/cpu_probe.elf" = ["user/tests/cpu_probe.c"]
 "apps/tests/scheduler_probe.elf" = ["user/tests/scheduler_probe.c"]
 "apps/tests/input_probe.elf" = ["user/tests/input_probe.c"]
+"apps/tests/graphics_probe.elf" = ["user/tests/graphics_probe.c", "user/lib/graphics.c", "lib/string.c"]

@@ -1,4 +1,5 @@
 #include "../include/terminal.h"
+#include "../include/clock.h"
 #include "../include/graphics.h"
 #include "../include/kernos16x32.h"
 #include "../include/kernos8x16.h"
@@ -7,7 +8,6 @@
 #include "../include/serial.h"
 #include "../include/status.h"
 #include "../include/string.h"
-#include "../include/timer.h"
 #include "../include/word_edit.h"
 
 #define TERM_W TERMINAL_COLUMNS_LIMIT
@@ -19,6 +19,7 @@
 #define CONTINUATION 3
 #define KEY_QUEUE 256
 #define DRAW_RUN_CELLS 16
+#define CARET_TOGGLE_MS 500
 
 typedef struct
 {
@@ -45,6 +46,7 @@ static unsigned key_head, key_tail;
 static uint16_t alternate_keys[KEY_QUEUE];
 static terminal_cursor_t alternate_cursor;
 static int alternate_active, alternate_caret;
+static int display_suspended;
 static int following = 1, redraw = 1, editor, line_ready,
            painted_cursor_visible, clear_pending;
 
@@ -585,11 +587,23 @@ static void draw_run (
     drawn_cells += count;
 }
 
+void terminal_suspend_display (
+    int suspended
+)
+{
+    display_suspended = suspended;
+    if (!suspended)
+    {
+        clear_pending = redraw = 1;
+    }
+}
+
 void render_terminal (
     void
 )
 {
-    if (!rows || columns <= CONTINUATION)
+    if (display_suspended || !rows ||
+        columns <= CONTINUATION)
     {
         return;
     }
@@ -603,7 +617,8 @@ void render_terminal (
     int visible =
         (alternate_active ? alternate_caret : following) &&
         shown.x < columns && shown.line >= top &&
-        shown.line - top < rows && timer_ticks % 50 < 25;
+        shown.line - top < rows &&
+        (clock_ms() / CARET_TOGGLE_MS) % 2 == 0;
     shown.line = visible ? shown.line - top : 0;
     uint64_t before = drawn_cells;
 
@@ -718,6 +733,7 @@ void terminal_panic (
         return;
     }
     panicking = 1;
+    terminal_suspend_display(0);
     editor = 0;
     alternate_active = 0;
     clear_screen();

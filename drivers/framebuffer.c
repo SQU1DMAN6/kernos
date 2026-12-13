@@ -9,6 +9,7 @@ typedef struct
     volatile uint8_t *address;
     uint32_t white;
     uint8_t pixel_size;
+    int native_rgb;
 } linear_framebuffer_t;
 
 static linear_framebuffer_t linear;
@@ -245,6 +246,48 @@ static void blit_mono (
     }
 }
 
+static void blit_bgra (
+    void *context,
+    uint32_t x,
+    uint32_t y,
+    const uint32_t *source,
+    uint32_t stride,
+    uint32_t width,
+    uint32_t height
+)
+{
+    const linear_framebuffer_t *fb = context;
+    for (uint32_t row = 0; row < height; row++)
+    {
+        volatile uint8_t *pixels =
+            fb->address +
+            (uint64_t)(y + row) * fb->mode.pitch +
+            (uint64_t)x * fb->pixel_size;
+        for (uint32_t col = 0; col < width; col++)
+        {
+            uint32_t rgb = source[col] & 0xFFFFFF;
+            uint32_t packed =
+                fb->native_rgb ? rgb : pack_colour(fb, rgb);
+            if (fb->pixel_size == 4)
+            {
+                ((volatile struct pixel32 *)pixels)[col]
+                    .value = packed;
+            }
+            else if (fb->pixel_size == 3)
+            {
+                store_rgb24(pixels + (size_t)col * 3,
+                            packed);
+            }
+            else
+            {
+                ((volatile struct pixel16 *)pixels)[col]
+                    .value = packed;
+            }
+        }
+        source += stride;
+    }
+}
+
 int framebuffer_init (
     const framebuffer_mode_t *mode
 )
@@ -272,6 +315,7 @@ int framebuffer_init (
     static const graphics_driver_t driver = {
         .fill = fill,
         .blit_mono = blit_mono,
+        .blit_bgra = blit_bgra,
         .present = present};
     linear = (linear_framebuffer_t){
         .mode = *mode,
@@ -279,9 +323,13 @@ int framebuffer_init (
         .white = channel_mask(mode->red, mode->bpp) |
                  channel_mask(mode->green, mode->bpp) |
                  channel_mask(mode->blue, mode->bpp),
-        .pixel_size = (mode->bpp + 7U) / 8U};
-    graphics_bind(
-        &driver, &linear, mode->width, mode->height
-    );
+        .pixel_size = (mode->bpp + 7U) / 8U,
+        .native_rgb = mode->red.position == 16 &&
+                      mode->green.position == 8 &&
+                      mode->blue.position == 0 &&
+                      mode->red.size == 8 &&
+                      mode->green.size == 8 &&
+                      mode->blue.size == 8};
+    graphics_bind(&driver, &linear, mode);
     return 1;
 }

@@ -20,7 +20,8 @@ enum
     USER_WAIT,
     USER_YIELD,
     USER_EVENT,
-    USER_FOCUS
+    USER_FOCUS,
+    USER_SURFACE
 };
 
 typedef struct

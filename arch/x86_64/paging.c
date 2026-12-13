@@ -447,6 +447,47 @@ static void refresh_user_page (
     }
 }
 
+static void prune_user_tables (
+    const vm_space_t *space, uintptr_t address
+)
+{
+    uint64_t *parents[3];
+    uint64_t *table = space->root;
+    unsigned depth = 0;
+    for (unsigned shift = 39; shift > 12; shift -= 9)
+    {
+        uint64_t *entry = &table[(address >> shift) & 511];
+        if (!(*entry & PAGE_PRESENT))
+        {
+            break;
+        }
+        if (!(*entry & PAGE_USER) || (*entry & PAGE_LARGE))
+        {
+            return;
+        }
+        parents[depth++] = entry;
+        table = (void *)(uintptr_t)(*entry & PAGE_ADDRESS);
+    }
+    while (depth)
+    {
+        for (unsigned i = 0; i < 512; i++)
+        {
+            if (table[i] & PAGE_PRESENT)
+            {
+                return;
+            }
+        }
+        uint64_t physical = (uintptr_t)table;
+        *parents[--depth] = 0;
+        pmm_free(physical, 1);
+        table =
+            depth
+                ? (void *)(uintptr_t)(*parents[depth - 1] &
+                                      PAGE_ADDRESS)
+                : space->root;
+    }
+}
+
 int vm_user_alloc (
     vm_space_t *space, uintptr_t address, unsigned flags
 )
@@ -457,13 +498,21 @@ int vm_user_alloc (
     }
     uint64_t *entry =
         leaf_for(space->root, address, PAGE_USER);
-    if (!entry || *entry)
+    if (!entry)
+    {
+        prune_user_tables(space, address);
+        refresh_user_page(space, address);
+        return 0;
+    }
+    if (*entry)
     {
         return 0;
     }
     uint64_t physical = pmm_alloc(1, BOOT_IDENTITY_LIMIT);
     if (!physical)
     {
+        prune_user_tables(space, address);
+        refresh_user_page(space, address);
         return 0;
     }
     uint64_t *page = (void *)(uintptr_t)physical;
@@ -509,6 +558,7 @@ int vm_user_unmap (
     }
     uint64_t physical = *entry & PAGE_ADDRESS;
     *entry = 0;
+    prune_user_tables(space, address);
     refresh_user_page(space, address);
     return pmm_free(physical, 1);
 }

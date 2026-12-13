@@ -188,6 +188,7 @@ void kmain (
            "system\n");
 
     acpi_init(&boot);
+    clock_init();
     pci_init();
     ahci_init();
     nvme_init();
@@ -222,10 +223,6 @@ void kmain (
             pic_unmask(12);
             serial_write_string("[ INPUT ] PS/2 pointer ready\n");
         }
-    }
-    if (poll_keyboard)
-    {
-        clock_init();
     }
     if (!firmware_keyboard)
     {

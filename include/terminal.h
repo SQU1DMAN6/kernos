@@ -14,6 +14,7 @@ extern unsigned input_cursor;
 int terminal_init (void);
 void terminal_expand_history (void);
 void render_terminal (void);
+void terminal_suspend_display (int suspended);
 uint64_t terminal_rendered_cells (void);
 void terminal_panic (uint64_t vector);
 void terminal_input_key (unsigned key);
