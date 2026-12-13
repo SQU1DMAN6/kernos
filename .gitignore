@@ -3,6 +3,7 @@
 iso
 kernos.iso
 /doc/*
+/evidence/*
 /build/
 /compile_commands.json
 /tests/*
