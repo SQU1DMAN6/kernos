@@ -76,6 +76,7 @@ typedef struct
     unsigned retained_lines, lines_back;
 } terminal_state_t;
 
+void sys_use_cwd (char *directory);
 int64_t sys_dispatch (unsigned number,
                       uintptr_t a,
                       uintptr_t b,

@@ -320,8 +320,8 @@ static int build_stack (
     return 0;
 }
 
-int elf_run (
-    const char *path, int argc, char *const argv[]
+static int64_t launch (
+    const char *path, int argc, char *const argv[], int wait
 )
 {
     if (!vm_nx_supported())
@@ -384,9 +384,22 @@ int elf_run (
         serial_write_string(canonical);
         serial_write_char('\n');
         process_result_t result;
-        status = process_enter(
-            &space, header.entry, stack, &result
-        );
+        if (!wait)
+        {
+            int64_t pid =
+                process_spawn(&space, header.entry, stack);
+            if (pid > 0)
+            {
+                return pid;
+            }
+            status = (int)pid;
+        }
+        else
+        {
+            status = process_enter(
+                &space, header.entry, stack, &result
+            );
+        }
         if (!status && result.faulted)
         {
             kprint("Process terminated by exception ");
@@ -419,4 +432,19 @@ int elf_run (
         serial_write_char('\n');
     }
     return status;
+}
+
+int elf_run (
+    const char *path, int argc, char *const argv[]
+)
+{
+    return (int)launch(path, argc, argv, 1);
+}
+
+int64_t elf_spawn (
+    const char *path
+)
+{
+    char *args[] = {(char *)path};
+    return launch(path, 1, args, 0);
 }

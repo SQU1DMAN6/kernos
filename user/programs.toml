@@ -10,3 +10,6 @@
 "apps/tests/readonly_test.elf" = ["user/tests/readonly_test.c"]
 "apps/tests/invalid_access.elf" = ["user/tests/invalid_access.c"]
 "apps/tests/process_isolation.elf" = ["user/tests/process_isolation.c"]
+"apps/tests/cpu_probe.elf" = ["user/tests/cpu_probe.c"]
+"apps/tests/scheduler_probe.elf" = ["user/tests/scheduler_probe.c"]
+"apps/tests/input_probe.elf" = ["user/tests/input_probe.c"]

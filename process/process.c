@@ -1,36 +1,240 @@
 #include "../include/process.h"
+#include "../include/elf.h"
+#include "../include/io.h"
 #include "../include/keyboard.h"
 #include "../include/pmm.h"
 #include "../include/serial.h"
 #include "../include/status.h"
 #include "../include/string.h"
 #include "../include/terminal.h"
+#include "../include/timer.h"
 #include "io.h"
 
-#define KERNEL_STACK_PAGES 4
+#define KERNEL_STACK_PAGES 8
 #define PROCESS_INPUT_SIZE 128
+#define PROCESS_EVENT_SIZE 64
+#define PROCESS_LIMIT 16
 #define CR0_TASK_SWITCHED (1UL << 3)
+
+typedef enum
+{
+    UNUSED,
+    RUNNABLE,
+    EXITING,
+    EXITED
+} process_state_t;
 
 typedef struct
 {
-    uint64_t pid;
-    const vm_space_t *space;
+    uint64_t pid, parent;
+    vm_space_t space;
     uint64_t kernel_stack;
-    uintptr_t entry, stack;
+    interrupt_frame_t frame;
+    _Alignas(16) uint8_t fp[512];
+    process_state_t state;
     process_result_t result;
     user_io_t io;
+    char cwd[FS_MAX_PATH];
     uint8_t input[PROCESS_INPUT_SIZE];
     unsigned input_head, input_tail;
+    user_event_t events[PROCESS_EVENT_SIZE];
+    unsigned event_head, event_tail;
+    int reset_input;
 } process_t;
 
-static process_t *current;
+static process_t processes[PROCESS_LIMIT];
+static process_t *current, *foreground, *input_owner;
 static uint64_t next_pid = 1;
+static unsigned next_slot;
+static _Alignas(16) uint8_t initial_fp[512];
+static int fp_ready;
 
-extern void arch_enter_user (uintptr_t entry,
-                             uintptr_t stack);
+extern void
+arch_enter_user (const interrupt_frame_t *frame);
 extern _Noreturn void arch_leave_user (void);
 extern const uint8_t user_probe_start[], user_probe_end[];
 extern const uint64_t user_probe_entries[5];
+
+static void init_fp (
+    void
+)
+{
+    if (fp_ready)
+    {
+        return;
+    }
+    uintptr_t cr0, cr4;
+    __asm__ volatile("mov %%cr0, %0; mov %%cr4, %1"
+                     : "=r"(cr0), "=r"(cr4));
+    cr0 =
+        (cr0 | (1UL << 5) | 2) & ~(CR0_TASK_SWITCHED | 4UL);
+    cr4 = (cr4 | (1UL << 9) | (1UL << 10)) & ~(1UL << 18);
+    __asm__ volatile(
+        "mov %0, %%cr0; mov %1, %%cr4" ::"r"(cr0), "r"(cr4)
+        : "memory"
+    );
+    // Restore an entirely zeroed register file with the
+    // architectural x87 and SSE reset control words.
+    initial_fp[0] = 0x7F;
+    initial_fp[1] = 0x03;
+    initial_fp[24] = 0x80;
+    initial_fp[25] = 0x1F;
+    fp_ready = 1;
+}
+
+static int submit (
+    vm_space_t *space,
+    uintptr_t entry,
+    uintptr_t stack,
+    process_t **result
+)
+{
+    if (!vm_nx_supported())
+    {
+        return K_UNSUPPORTED;
+    }
+    if ((stack & 15) ||
+        !vm_user_translate(space, entry, VM_USER_EXEC) ||
+        !vm_user_translate(space, stack - 1, VM_USER_WRITE))
+    {
+        return K_INVALID;
+    }
+    for (unsigned i = 0; i < PROCESS_LIMIT; i++)
+    {
+        process_t *task = &processes[i];
+        if (task->state != UNUSED)
+        {
+            continue;
+        }
+        uint64_t kernel_stack =
+            pmm_alloc(KERNEL_STACK_PAGES,
+                      BOOT_IDENTITY_LIMIT);
+        if (!kernel_stack)
+        {
+            return K_NOMEM;
+        }
+        memset(task, 0, sizeof(*task));
+        task->pid = next_pid++;
+        task->parent = current ? current->pid : 0;
+        task->kernel_stack = kernel_stack;
+        task->space = *space;
+        space->root = 0;
+        task->frame = (interrupt_frame_t){.rip = entry,
+                                          .rsp = stack,
+                                          .cs = 0x33,
+                                          .ss = 0x2b,
+                                          .rflags = 0x202};
+        sys_pwd(task->cwd, sizeof(task->cwd));
+        init_fp();
+        memcpy(task->fp, initial_fp, sizeof(task->fp));
+        task->state = RUNNABLE;
+        *result = task;
+        return 0;
+    }
+    return K_NOSPACE;
+}
+
+int64_t process_spawn (
+    vm_space_t *space, uintptr_t entry, uintptr_t stack
+)
+{
+    if (!timer_preemptive())
+    {
+        return K_UNSUPPORTED;
+    }
+    process_t *task;
+    int status = submit(space, entry, stack, &task);
+    return status < 0 ? status : (int64_t)task->pid;
+}
+
+static void reap (
+    process_t *task
+)
+{
+    if (input_owner == task)
+    {
+        input_owner = task == foreground ? 0 : foreground;
+        process_input_event(&(user_event_t){
+            .type = INPUT_RESET});
+    }
+    user_io_close(&task->io);
+    vm_space_destroy(&task->space);
+    pmm_free(task->kernel_stack, KERNEL_STACK_PAGES);
+    for (unsigned i = 0; i < PROCESS_LIMIT; i++)
+    {
+        process_t *child = &processes[i];
+        if (child->state != UNUSED &&
+            child->parent == task->pid)
+        {
+            child->parent = 0;
+            if (child->state == EXITED)
+            {
+                child->state = UNUSED;
+            }
+            else
+            {
+                child->state = EXITING;
+            }
+        }
+    }
+    task->state = task == foreground || task->parent
+                      ? EXITED
+                      : UNUSED;
+}
+
+int process_pump (
+    void
+)
+{
+    for (unsigned i = 0; i < PROCESS_LIMIT; i++)
+    {
+        unsigned slot = (next_slot + i) % PROCESS_LIMIT;
+        process_t *task = &processes[slot];
+        if (task->state == EXITING)
+        {
+            reap(task);
+        }
+        if (task->state != RUNNABLE)
+        {
+            continue;
+        }
+        next_slot = (slot + 1) % PROCESS_LIMIT;
+        uintptr_t flags = interrupts_save();
+        current = task;
+        sys_use_cwd(task->cwd);
+        idt_set_kernel_stack(task->kernel_stack +
+                             KERNEL_STACK_PAGES *
+                                 PAGE_SIZE);
+        vm_space_activate(&task->space);
+        __asm__ volatile("fxrstor64 %0" ::"m"(task->fp)
+                         : "memory");
+        arch_enter_user(&task->frame);
+        __asm__ volatile("fxsave64 %0"
+                         : "=m"(task->fp)::"memory");
+        vm_space_activate(0);
+        idt_set_kernel_stack(0);
+        sys_use_cwd(0);
+        current = 0;
+        if (task->state == EXITING)
+        {
+            reap(task);
+        }
+        interrupts_restore(flags);
+        return 1;
+    }
+    return 0;
+}
+
+void process_preempt (
+    const interrupt_frame_t *frame
+)
+{
+    if (current && (frame->cs & 3) == 3)
+    {
+        current->frame = *frame;
+        arch_leave_user();
+    }
+}
 
 int process_enter (
     vm_space_t *space,
@@ -39,54 +243,26 @@ int process_enter (
     process_result_t *result
 )
 {
-    if (!vm_nx_supported())
-    {
-        return K_UNSUPPORTED;
-    }
-    if (current)
+    if (foreground || current)
     {
         return K_BUSY;
     }
-    if ((stack & 15) ||
-        !vm_user_translate(space, entry, VM_USER_EXEC) ||
-        !vm_user_translate(space, stack - 1, VM_USER_WRITE))
+    int status = submit(space, entry, stack, &foreground);
+    if (status < 0)
     {
-        return K_INVALID;
+        return status;
     }
-
-    uint64_t kernel_stack =
-        pmm_alloc(KERNEL_STACK_PAGES, BOOT_IDENTITY_LIMIT);
-    if (!kernel_stack)
+    input_owner = foreground;
+    while (foreground->state != EXITED)
     {
-        return K_NOMEM;
+        process_pump();
+        keyboard_poll_sources();
+        keyboard_process();
+        render_terminal();
     }
-    process_t process = {.pid = next_pid++,
-                         .space = space,
-                         .kernel_stack = kernel_stack,
-                         .entry = entry,
-                         .stack = stack};
-    uintptr_t flags, cr0;
-    __asm__ volatile("pushfq; pop %0; cli; mov %%cr0, %1"
-                     : "=r"(flags), "=r"(cr0)::"memory");
-    uintptr_t restricted = cr0 | CR0_TASK_SWITCHED;
-    // The initial ABI uses general-purpose registers.
-    // User attempts to touch extended state trap.
-    __asm__ volatile("mov %0, %%cr0" ::"r"(restricted)
-                     : "memory");
-    current = &process;
-    idt_set_kernel_stack(process.kernel_stack +
-                         KERNEL_STACK_PAGES * PAGE_SIZE);
-    vm_space_activate(space);
-    arch_enter_user(process.entry, process.stack);
-    vm_space_activate(0);
-    user_io_close(&process.io);
-    idt_set_kernel_stack(0);
-    current = 0;
-    __asm__ volatile("mov %0, %%cr0" ::"r"(cr0) : "memory");
-    pmm_free(process.kernel_stack, KERNEL_STACK_PAGES);
-    *result = process.result;
-    __asm__ volatile("push %0; popfq" ::"r"(flags)
-                     : "memory");
+    *result = foreground->result;
+    foreground->state = UNUSED;
+    foreground = input_owner = 0;
     return 0;
 }
 
@@ -98,7 +274,7 @@ static int64_t console_write (
     {
         return K_INVALID;
     }
-    if (!user_buffer(current->space, address, size, 0))
+    if (!user_buffer(&current->space, address, size, 0))
     {
         return K_RANGE;
     }
@@ -130,18 +306,19 @@ int process_input_key (
     unsigned key
 )
 {
-    if (!current)
+    process_t *task = foreground;
+    if (!task)
     {
         return 0;
     }
     if ((key >= 32 && key < 127) || key == '\n' ||
         key == '\t' || key == '\b')
     {
-        unsigned head = current->input_head;
-        if (head - current->input_tail < PROCESS_INPUT_SIZE)
+        unsigned head = task->input_head;
+        if (head - task->input_tail < PROCESS_INPUT_SIZE)
         {
-            current->input[head % PROCESS_INPUT_SIZE] = key;
-            current->input_head++;
+            task->input[head % PROCESS_INPUT_SIZE] = key;
+            task->input_head++;
         }
     }
     return 1;
@@ -156,7 +333,7 @@ static int64_t console_read (
         return K_INVALID;
     }
     if (!user_buffer(
-            current->space, address, size, VM_USER_WRITE
+            &current->space, address, size, VM_USER_WRITE
         ))
     {
         return K_RANGE;
@@ -166,11 +343,6 @@ static int64_t console_read (
         return 0;
     }
 
-    // The normal keyboard decoder routes all foreground
-    // events to this process until its syscall returns.
-    render_terminal();
-    keyboard_poll_sources();
-    keyboard_process();
     uint8_t buffer[PROCESS_INPUT_SIZE];
     size_t count =
         current->input_head - current->input_tail;
@@ -189,6 +361,116 @@ static int64_t console_read (
     }
     memcpy((void *)address, buffer, count);
     return count;
+}
+
+void process_input_event (
+    const user_event_t *event
+)
+{
+    process_t *task = input_owner;
+    if (!task || task->state != RUNNABLE)
+    {
+        return;
+    }
+    if (event->type == INPUT_RESET ||
+        task->event_head - task->event_tail ==
+            PROCESS_EVENT_SIZE)
+    {
+        task->event_tail = task->event_head;
+        task->reset_input = 1;
+    }
+    if (event->type != INPUT_RESET)
+    {
+        task->events[task->event_head++ %
+                     PROCESS_EVENT_SIZE] = *event;
+    }
+}
+
+static int focus_child (
+    uint64_t pid
+)
+{
+    if (current != foreground)
+    {
+        return K_BUSY;
+    }
+    for (unsigned i = 0; i < PROCESS_LIMIT; i++)
+    {
+        process_t *task = &processes[i];
+        if (task->state == RUNNABLE && task->pid == pid &&
+            (task == current ||
+             task->parent == current->pid))
+        {
+            if (task != input_owner)
+            {
+                process_input_event(&(user_event_t){
+                    .type = INPUT_RESET});
+                input_owner = task;
+                process_input_event(&(user_event_t){
+                    .type = INPUT_RESET});
+            }
+            return 0;
+        }
+    }
+    return K_NOENT;
+}
+
+static int64_t read_event (
+    uintptr_t address, size_t size
+)
+{
+    if (size != sizeof(user_event_t) ||
+        !user_buffer(
+            &current->space, address, size, VM_USER_WRITE
+        ))
+    {
+        return K_RANGE;
+    }
+    user_event_t event = {.type = INPUT_RESET};
+    if (current->reset_input)
+    {
+        current->reset_input = 0;
+    }
+    else if (current->event_head != current->event_tail)
+    {
+        event = current->events[current->event_tail++ %
+                                PROCESS_EVENT_SIZE];
+    }
+    else
+    {
+        return K_AGAIN;
+    }
+    memcpy((void *)address, &event, size);
+    return 0;
+}
+
+static int64_t wait_child (
+    uint64_t pid, uintptr_t address, size_t size
+)
+{
+    if (size != sizeof(user_exit_t) ||
+        !user_buffer(
+            &current->space, address, size, VM_USER_WRITE
+        ))
+    {
+        return K_RANGE;
+    }
+    for (unsigned i = 0; i < PROCESS_LIMIT; i++)
+    {
+        process_t *task = &processes[i];
+        if (task->state != UNUSED && task->pid == pid &&
+            task->parent == current->pid)
+        {
+            if (task->state != EXITED)
+            {
+                return K_AGAIN;
+            }
+            memcpy((void *)address, &task->result, size);
+            task->state = UNUSED;
+            return 0;
+        }
+    }
+    return K_NOENT;
 }
 
 int process_interrupt (
@@ -212,8 +494,13 @@ int process_interrupt (
             frame->rax = console_read(frame->rdi,
                                       frame->rsi,
                                       frame->rdx);
+            if (!timer_preemptive())
+            {
+                process_preempt(frame);
+            }
             return 1;
         case USER_EXIT:
+            current->state = EXITING;
             current->result.status = (int32_t)frame->rdi;
             serial_write_string("[ PROCESS ] Exit PID ");
             serial_write_hex64(current->pid);
@@ -224,13 +511,55 @@ int process_interrupt (
         case USER_GETPID:
             frame->rax = current->pid;
             return 1;
+        case USER_SPAWN:
+        {
+            char path[FS_MAX_PATH];
+            int status = user_copy_path(&current->space,
+                                        frame->rdi,
+                                        path);
+            frame->rax =
+                status < 0 ? status : elf_spawn(path);
+            return 1;
+        }
+        case USER_WAIT:
+            frame->rax = wait_child(frame->rdi,
+                                    frame->rsi,
+                                    frame->rdx);
+            return 1;
+        case USER_YIELD:
+            frame->rax = 0;
+            process_preempt(frame);
+            return 1;
+        case USER_FOCUS:
+            frame->rax = focus_child(frame->rdi);
+            return 1;
+        case USER_EVENT:
+            frame->rax = read_event(frame->rsi, frame->rdx);
+            if (frame->rax == (uint64_t)K_AGAIN &&
+                !timer_preemptive())
+            {
+                process_preempt(frame);
+            }
+            return 1;
         default:
+            if (frame->rax >= USER_TERMINAL_ALTERNATE &&
+                frame->rax <= USER_TERMINAL_KEY &&
+                current != foreground)
+            {
+                frame->rax = K_BUSY;
+                return 1;
+            }
             frame->rax = user_io_call(&current->io,
-                                      current->space,
+                                      &current->space,
                                       frame->rax,
                                       frame->rdi,
                                       frame->rsi,
                                       frame->rdx);
+            if (frame->rax == (uint64_t)K_AGAIN &&
+                !timer_preemptive())
+            {
+                process_preempt(frame);
+            }
             return 1;
         }
     }
@@ -239,6 +568,7 @@ int process_interrupt (
     {
         return 0;
     }
+    current->state = EXITING;
     current->result =
         (process_result_t){.faulted = 1,
                            .vector = frame->vector,

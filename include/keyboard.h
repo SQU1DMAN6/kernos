@@ -14,10 +14,11 @@ typedef struct
 int keyboard_init (void);
 void keyboard_irq (void);
 void keyboard_poll (void);
-void keyboard_key_press (uint8_t code,
+int ps2_pointer_init (void);
+void keyboard_key_event (uint8_t code,
                          int is_extended,
-                         int shifted,
-                         int control);
+                         unsigned modifiers,
+                         unsigned flags);
 int keyboard_pending (void);
 void keyboard_process (void);
 void keyboard_set_polling (int legacy, unsigned usb_hosts);

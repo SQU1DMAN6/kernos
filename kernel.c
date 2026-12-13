@@ -11,6 +11,7 @@
 #include "include/pci.h"
 #include "include/pic.h"
 #include "include/pmm.h"
+#include "include/process.h"
 #include "include/runtime.h"
 #include "include/serial.h"
 #include "include/shell.h"
@@ -202,8 +203,7 @@ void kmain (
 
     pic_remap_and_mask();
     irq_set_handler(0, timer_handler_main);
-    timer_init();
-    pic_unmask(0);
+    timer_start();
     int firmware_keyboard = acpi_has_legacy_keyboard();
     int force_keyboard_poll =
         boot_has_option(&boot, "i8042-probe");
@@ -216,6 +216,12 @@ void kmain (
     {
         irq_set_handler(1, keyboard_irq);
         pic_unmask(1);
+        if (ps2_pointer_init())
+        {
+            irq_set_handler(12, keyboard_irq);
+            pic_unmask(12);
+            serial_write_string("[ INPUT ] PS/2 pointer ready\n");
+        }
     }
     if (poll_keyboard)
     {
@@ -302,6 +308,7 @@ void kmain (
     __asm__ volatile("sti" ::: "memory");
     for (;;)
     {
+        int dispatched = process_pump();
         int polling = keyboard_poll_sources();
         keyboard_process();
         uint64_t tick = timer_ticks;
@@ -310,7 +317,7 @@ void kmain (
         // Close the gap where IRQ1 could enqueue input just
         // before halt.
         __asm__ volatile("cli" ::: "memory");
-        if (!polling && !keyboard_pending() &&
+        if (timer_preemptive() && !dispatched && !polling && !keyboard_pending() &&
             timer_ticks == tick)
         {
             __asm__ volatile("sti; hlt" ::: "memory");

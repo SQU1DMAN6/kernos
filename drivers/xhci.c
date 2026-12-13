@@ -3,6 +3,7 @@
 #include "../include/paging.h"
 #include "../include/pci.h"
 #include "../include/pmm.h"
+#include "../include/process.h"
 #include "../include/serial.h"
 #include "../include/string.h"
 #include "../include/usb_keyboard.h"
@@ -104,7 +105,7 @@ typedef struct
     uint64_t scan_at;
     uint16_t report_length;
     uint8_t slot, endpoint, protocol, slot_type, connected,
-        attempted, control_error;
+        attempted, control_error, pointer;
 } port_t;
 
 typedef struct
@@ -134,11 +135,11 @@ typedef struct
 
 typedef struct
 {
-    uint8_t interface, config, address, interval;
+    uint8_t interface, config, address, interval, pointer;
     uint16_t packet;
     uint8_t burst;
     uint16_t payload;
-} keyboard_endpoint_t;
+} hid_endpoint_t;
 
 _Static_assert(sizeof(trb_t) == 16, "xHCI TRB layout");
 _Static_assert(sizeof(event_segment_t) == 16,
@@ -359,16 +360,35 @@ static void consume_events (
             result != COMPLETION_SHORT)
         {
             port->keyboard.repeat = 0;
-            log_host(host, "keyboard transfer stopped");
+            log_host(host,
+                     port->pointer
+                         ? "pointer transfer stopped"
+                         : "keyboard transfer stopped");
+            process_input_event(&(user_event_t){
+                .type = INPUT_RESET});
             continue;
         }
-        if ((event.status & 0xFFFFFF) <=
-            (unsigned)port->report_length - 8)
+        unsigned remaining = event.status & 0xFFFFFF;
+        if (remaining <= port->report_length)
         {
-            reports++;
-            usb_keyboard_report(&port->keyboard,
-                                port->report,
-                                now);
+            unsigned length =
+                port->report_length - remaining;
+            if (port->pointer && length >= 3)
+            {
+                process_input_event(&(user_event_t){
+                    .type = INPUT_POINTER,
+                    .x = (int8_t)port->report[1],
+                    .y = (int8_t)port->report[2],
+                    .wheel = length > 3 ? (int8_t)port->report[3] : 0,
+                    .buttons = port->report[0] & 7});
+            }
+            else if (!port->pointer && length >= 8)
+            {
+                reports++;
+                usb_keyboard_report(&port->keyboard,
+                                    port->report,
+                                    now);
+            }
         }
         queue_report(host, port);
     }
@@ -505,11 +525,11 @@ static uint16_t little16 (
     return bytes[0] | ((uint16_t)bytes[1] << 8);
 }
 
-static int find_keyboard (
+static int find_boot_hid (
     host_t *host,
     port_t *port,
     unsigned config_index,
-    keyboard_endpoint_t *keyboard
+    hid_endpoint_t *keyboard
 )
 {
     unsigned value = 0x200 | config_index;
@@ -525,6 +545,7 @@ static int find_keyboard (
 
     int boot_interface = 0;
     uint8_t interface = 0;
+    int pointer = 0;
     for (unsigned offset = host->buffer[0];
          offset + 2 <= total;)
     {
@@ -536,19 +557,24 @@ static int find_keyboard (
         {
             boot_interface = length >= 9 && !desc[3] &&
                              desc[5] == 3 && desc[6] == 1 &&
-                             desc[7] == 1;
+                             (desc[7] == 1 || desc[7] == 2);
             if (boot_interface)
+            {
                 interface = desc[2];
+                pointer = desc[7] == 2;
+            }
         }
         if (boot_interface && desc[1] == 5 && length >= 7 &&
             (desc[2] & 0x80) && (desc[2] & 0xF) &&
             (desc[3] & 3) == 3)
         {
             uint16_t packet = little16(desc + 4) & 0x7FF;
-            if (packet >= 8 && packet <= 1024 && desc[6])
+            if (packet >= (pointer ? 3 : 8) &&
+                packet <= 1024 && desc[6])
             {
-                *keyboard = (keyboard_endpoint_t){
+                *keyboard = (hid_endpoint_t){
                     .interface = interface,
+                    .pointer = pointer,
                     .config = host->buffer[5],
                     .address = desc[2],
                     .interval = desc[6],
@@ -631,6 +657,7 @@ static void release_port (
     port->pending = 0;
     port->slot = port->endpoint = port->control_error = 0;
     port->keyboard = (usb_keyboard_t){0};
+    port->pointer = 0;
 }
 
 static void close_port (
@@ -649,7 +676,13 @@ static void close_port (
         return;
     }
     if (port->endpoint)
-        log_host(host, "keyboard disconnected");
+    {
+        log_host(host,
+                 port->pointer ? "pointer disconnected"
+                               : "keyboard disconnected");
+        process_input_event(&(user_event_t){
+            .type = INPUT_RESET});
+    }
     release_port(host, port);
 }
 
@@ -768,11 +801,11 @@ static int open_port (
         host->buffer[1] != 1)
         return 0;
 
-    keyboard_endpoint_t keyboard;
+    hid_endpoint_t keyboard;
     unsigned configurations = host->buffer[17];
     unsigned config = 0;
     while (config < configurations &&
-           !find_keyboard(host, port, config, &keyboard))
+           !find_boot_hid(host, port, config, &keyboard))
     {
         if (host->failed || port->control_error)
             return 0;
@@ -824,7 +857,10 @@ static int open_port (
 
     port->endpoint = endpoint;
     port->report_length = keyboard.packet;
-    log_host(host, "boot keyboard ready");
+    port->pointer = keyboard.pointer;
+    log_host(host,
+             port->pointer ? "boot pointer ready"
+                           : "boot keyboard ready");
     queue_report(host, port);
     return 1;
 }
@@ -1212,7 +1248,8 @@ unsigned xhci_keyboard_count (
             continue;
         for (unsigned port = 0; port < hosts[i].ports;
              port++)
-            count += hosts[i].port[port].pending != 0;
+            count += hosts[i].port[port].pending != 0 &&
+                     !hosts[i].port[port].pointer;
     }
     return count;
 }

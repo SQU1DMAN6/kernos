@@ -3,6 +3,7 @@
 #include "../../include/process.h"
 #include "../../include/serial.h"
 #include "../../include/terminal.h"
+#include "../../include/timer.h"
 #include <stddef.h>
 
 #define CODE_SELECTOR 0x08
@@ -122,6 +123,12 @@ void interrupt_dispatch (
     interrupt_frame_t *frame
 )
 {
+    if (frame->vector == LOCAL_TIMER_VECTOR)
+    {
+        timer_local_interrupt();
+        process_preempt(frame);
+        return;
+    }
     if (frame->vector >= PIC_VECTOR &&
         frame->vector < PIC_VECTOR + 16)
     {
@@ -135,6 +142,10 @@ void interrupt_dispatch (
             irq_handlers[irq]();
         }
         pic_acknowledge(irq);
+        if (!irq)
+        {
+            process_preempt(frame);
+        }
         return;
     }
 

@@ -2,6 +2,7 @@
 #define KERNOS_PROCESS_IO_H
 
 #include "../include/paging.h"
+#include "../include/vfs.h"
 
 typedef struct
 {
@@ -9,6 +10,9 @@ typedef struct
     int alternate;
 } user_io_t;
 
+int user_copy_path (const vm_space_t *space,
+                    uintptr_t address,
+                    char path[FS_MAX_PATH]);
 int user_buffer (const vm_space_t *space,
                  uintptr_t address,
                  size_t size,

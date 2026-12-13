@@ -5,7 +5,11 @@
 
 extern volatile uint64_t timer_ticks;
 
-void timer_init (void);
+#define LOCAL_TIMER_VECTOR 0x40
+
+void timer_start (void);
+int timer_preemptive (void);
+void timer_local_interrupt (void);
 void timer_handler_main (void);
 
 #endif

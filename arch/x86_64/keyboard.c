@@ -25,7 +25,7 @@ typedef struct
 
 typedef struct
 {
-    uint8_t code, extended, shifted, control;
+    uint8_t code, extended, modifiers, flags;
 } key_event_t;
 
 static scan_byte_t queue[QUEUE_CAPACITY];
@@ -36,11 +36,14 @@ static uint64_t drops, handled_drops;
 static keyboard_stats_t stats;
 static int has_tsc;
 
-static unsigned shifts, controls;
+static unsigned shifts, controls, alts, supers;
+static uint8_t held[256], mouse_packet[3];
+static unsigned mouse_used;
+static int ps2_pointer;
 static unsigned polled_usb;
 static int polled_legacy, checking_cancel, cancelled;
 static unsigned pause_bytes;
-static int caps_lock, caps_down, extended;
+static int caps_lock, extended;
 
 static int controller_ready (
     void
@@ -122,6 +125,88 @@ int keyboard_init (
     return controller_command(0xAE);
 }
 
+static int mouse_enable_reports (
+    void
+)
+{
+    if (!controller_command(0xD4) || !controller_ready())
+    {
+        return 0;
+    }
+    write_port(DATA_PORT, 0xF4);
+    for (unsigned i = 0; i < 32768; i++)
+    {
+        uint8_t status = read_port(STATUS_PORT);
+        if ((status &
+             (OUTPUT_FULL | AUX_DATA | DATA_ERROR)) ==
+            (OUTPUT_FULL | AUX_DATA))
+        {
+            return read_port(DATA_PORT) == 0xFA;
+        }
+    }
+    return 0;
+}
+
+int ps2_pointer_init (
+    void
+)
+{
+    uint8_t config;
+    if (!controller_command(0xAD))
+    {
+        return 0;
+    }
+    for (unsigned i = 0;
+         i < 32 && (read_port(STATUS_PORT) & OUTPUT_FULL);
+         i++)
+    {
+        (void)read_port(DATA_PORT);
+    }
+    if (controller_command(0xA8) &&
+        controller_command(0x20) &&
+        controller_read(&config) && !(config & 0x20) &&
+        mouse_enable_reports() &&
+        controller_command(0x60) && controller_ready())
+    {
+        write_port(DATA_PORT, config | 2);
+        ps2_pointer = 1;
+    }
+    if (!ps2_pointer)
+    {
+        controller_command(0xA7);
+    }
+    controller_command(0xAE);
+    return ps2_pointer;
+}
+
+static void ps2_pointer_byte (
+    uint8_t byte
+)
+{
+    if (!mouse_used && !(byte & 8))
+    {
+        return;
+    }
+    mouse_packet[mouse_used++] = byte;
+    if (mouse_used != sizeof(mouse_packet))
+    {
+        return;
+    }
+    mouse_used = 0;
+    unsigned header = mouse_packet[0];
+    user_event_t event = {.type = INPUT_POINTER,
+                          .x = (int)mouse_packet[1] -
+                               ((header & 0x10) ? 256 : 0),
+                          .y = ((header & 0x20) ? 256 : 0) -
+                               (int)mouse_packet[2],
+                          .buttons = header & 7};
+    if (header & 0xC0)
+    {
+        event.x = event.y = 0;
+    }
+    process_input_event(&event);
+}
+
 static uint64_t read_cycles (
     void
 )
@@ -151,6 +236,14 @@ static void drain_controller (
         uint8_t code = read_port(DATA_PORT);
         if (status & AUX_DATA)
         {
+            if (ps2_pointer && !(status & DATA_ERROR))
+            {
+                ps2_pointer_byte(code);
+            }
+            else
+            {
+                mouse_used = 0;
+            }
             continue;
         }
 
@@ -360,8 +453,11 @@ static void apply_key (
     }
 }
 
-void keyboard_key_press (
-    uint8_t code, int is_extended, int shifted, int control
+void keyboard_key_event (
+    uint8_t code,
+    int is_extended,
+    unsigned modifiers,
+    unsigned flags
 )
 {
     if (code >= 128)
@@ -371,10 +467,12 @@ void keyboard_key_press (
     if (key_head - key_tail == QUEUE_CAPACITY)
     {
         stats.dropped++;
-        return;
+        key_tail = key_head;
+        process_input_event(&(user_event_t){
+            .type = INPUT_RESET});
     }
     key_events[key_head++ % QUEUE_CAPACITY] = (key_event_t){
-        code, is_extended != 0, shifted != 0, control != 0};
+        code, is_extended != 0, modifiers, flags};
 }
 
 static void handle_scan_byte (
@@ -400,52 +498,50 @@ static void handle_scan_byte (
 
     int is_extended = extended;
     extended = 0;
-    int released = (code & 0x80) != 0;
+    int pressed = !(code & 0x80);
     code &= 0x7F;
+    unsigned *modifier = 0;
+    unsigned mask = is_extended ? 2 : 1;
     if (code == 0x1D)
     {
-        unsigned mask = is_extended ? 2 : 1;
-        if (released)
-        {
-            controls &= ~mask;
-        }
-        else
-        {
-            controls |= mask;
-        }
-        return;
+        modifier = &controls;
+    }
+    else if (code == 0x38)
+    {
+        modifier = &alts;
+    }
+    else if (is_extended && (code == 0x5B || code == 0x5C))
+    {
+        modifier = &supers;
+        mask = code == 0x5B ? 1 : 2;
+    }
+    else if (!is_extended && (code == 0x2A || code == 0x36))
+    {
+        modifier = &shifts;
+        mask = code == 0x2A ? 1 : 2;
+    }
+    if (modifier)
+    {
+        *modifier =
+            pressed ? *modifier | mask : *modifier & ~mask;
     }
 
-    if (!is_extended && (code == 0x2A || code == 0x36))
+    unsigned index = code + (is_extended ? 128 : 0);
+    unsigned flags = pressed ? INPUT_PRESS : 0;
+    if (pressed && held[index])
     {
-        unsigned mask = code == 0x2A ? 1 : 2;
-        if (released)
+        if (code == 0x3A && !is_extended)
         {
-            shifts &= ~mask;
+            return;
         }
-        else
-        {
-            shifts |= mask;
-        }
-        return;
+        flags |= INPUT_REPEAT;
     }
-
-    if (!is_extended && code == 0x3A)
-    {
-        if (!released && !caps_down)
-        {
-            keyboard_key_press(code, 0, shifts, controls);
-        }
-        caps_down = !released;
-        return;
-    }
-
-    if (!released)
-    {
-        keyboard_key_press(
-            code, is_extended, shifts, controls
-        );
-    }
+    held[index] = pressed;
+    unsigned modifiers = (shifts ? INPUT_SHIFT : 0) |
+                         (controls ? INPUT_CTRL : 0) |
+                         (alts ? INPUT_ALT : 0) |
+                         (supers ? INPUT_SUPER : 0);
+    keyboard_key_event(code, is_extended, modifiers, flags);
 }
 
 void keyboard_process (
@@ -469,8 +565,14 @@ void keyboard_process (
                          write_index,
                          __ATOMIC_RELEASE);
         interrupts_restore(flags);
-        shifts = controls = pause_bytes = 0;
-        caps_down = extended = 0;
+        shifts = controls = alts = supers = pause_bytes = 0;
+        extended = 0;
+        for (unsigned i = 0; i < sizeof(held); i++)
+        {
+            held[i] = 0;
+        }
+        process_input_event(&(user_event_t){
+            .type = INPUT_RESET});
     }
 
     for (unsigned i = 0; i < 64; i++)
@@ -501,9 +603,18 @@ void keyboard_process (
     {
         key_event_t key =
             key_events[key_tail++ % QUEUE_CAPACITY];
-        apply_key(
-            key.code, key.extended, key.shifted, key.control
-        );
+        process_input_event(&(user_event_t){
+            .type = INPUT_KEY,
+            .code = key.code | (key.extended ? 0x100U : 0),
+            .modifiers = key.modifiers,
+            .flags = key.flags});
+        if (key.flags & INPUT_PRESS)
+        {
+            apply_key(key.code,
+                      key.extended,
+                      key.modifiers & INPUT_SHIFT,
+                      key.modifiers & INPUT_CTRL);
+        }
     }
 }
 

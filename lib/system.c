@@ -3,7 +3,15 @@
 #include "../include/string.h"
 #include "../include/terminal.h"
 
-static char cwd[FS_MAX_PATH] = "RAM:/";
+static char shell_cwd[FS_MAX_PATH] = "RAM:/";
+static char *cwd = shell_cwd;
+
+void sys_use_cwd (
+    char *directory
+)
+{
+    cwd = directory ? directory : shell_cwd;
+}
 
 static int protects_cwd (
     const char *path

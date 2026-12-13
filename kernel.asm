@@ -121,8 +121,8 @@ long_entry:
     hlt
     jmp .halt
 
-; SysV kernel arguments: user RIP and RSP. The caller
-; has disabled interrupts before changing stacks.
+; Restore an owned userspace interrupt frame. The kernel
+; scheduler regains control after one dispatch.
 global arch_enter_user
 arch_enter_user:
     push rbp
@@ -132,28 +132,8 @@ arch_enter_user:
     push r14
     push r15
     mov [rel user_return_stack], rsp
-
-    push qword USER_DATA
-    push rsi
-    push qword 0x202
-    push qword USER_CODE
-    push rdi
-    xor eax, eax
-    xor ebx, ebx
-    xor ecx, ecx
-    xor edx, edx
-    xor ebp, ebp
-    xor esi, esi
-    xor edi, edi
-    xor r8d, r8d
-    xor r9d, r9d
-    xor r10d, r10d
-    xor r11d, r11d
-    xor r12d, r12d
-    xor r13d, r13d
-    xor r14d, r14d
-    xor r15d, r15d
-    iretq
+    mov rsp, rdi
+    jmp restore_interrupt_frame
 
 ; Called on the process stack with interrupts disabled.
 ; Continue the original kernel call with its own stack.
@@ -207,6 +187,7 @@ interrupt_common:
     and rsp, -16
     call interrupt_dispatch
     mov rsp, rbx
+restore_interrupt_frame:
     pop r15
     pop r14
     pop r13

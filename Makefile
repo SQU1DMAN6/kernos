@@ -35,11 +35,13 @@ $(GRUB_DIR)/grub.cfg: grub.cfg
 $(KERNEL).iso: $(BOOT_DIR)/$(KERNEL) $(GRUB_DIR)/grub.cfg flash-apps tools/package_flash.py tools/iso_time.c
 	python3 tools/package_flash.py "$(GRUB_MKRESCUE)" "$(HOSTCC)" $@ $(BOOT_DIR) $(BUILD) flash
 
-compile_commands.json: Makefile $(SOURCES) $(wildcard user/*.c)
-	@printf '%s\n' $(SOURCES) $(wildcard user/*.c) | python3 -c 'import json, os, sys; print(json.dumps([{"directory": os.getcwd(), "file": f, "command": "$(CC) " + ("$(USER_CFLAGS)" if f.startswith("user/") else "$(CFLAGS)") + " -c " + f} for f in sys.stdin.read().splitlines()], indent=2))' > $@
+USER_SOURCES := $(shell find user -name '*.c' | sort)
+
+compile_commands.json: Makefile $(SOURCES) $(USER_SOURCES)
+	@printf '%s\n' $(SOURCES) $(USER_SOURCES) | python3 -c 'import json, os, sys; print(json.dumps([{"directory": os.getcwd(), "file": f, "command": "$(CC) " + ("$(USER_CFLAGS)" if f.startswith("user/") else "$(CFLAGS)") + " -c " + f} for f in sys.stdin.read().splitlines()], indent=2))' > $@
 
 clangd-check: compile_commands.json
-	@set -e; for file in $(SOURCES) $(wildcard fs/*.h include/*.h user/*.c user/*.h); do \
+	@set -e; for file in $(SOURCES) $(USER_SOURCES) $(wildcard fs/*.h include/*.h user/*.h process/*.h); do \
 		printf 'clangd %s\n' "$$file"; \
 		clangd --tweaks=none --check="$$file" --compile-commands-dir=. --log=error; \
 	done

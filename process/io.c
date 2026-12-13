@@ -1,5 +1,4 @@
 #include "io.h"
-#include "../include/keyboard.h"
 #include "../include/status.h"
 #include "../include/string.h"
 #include "../include/terminal.h"
@@ -38,7 +37,7 @@ int user_buffer (
     return 1;
 }
 
-static int copy_path (
+int user_copy_path (
     const vm_space_t *space,
     uintptr_t address,
     char path[FS_MAX_PATH]
@@ -173,7 +172,7 @@ static int64_t file_call (
                         c < PAGE_SIZE ? c : PAGE_SIZE);
     }
     char path[FS_MAX_PATH];
-    int status = copy_path(space, a, path);
+    int status = user_copy_path(space, a, path);
     if (status < 0)
     {
         return status;
@@ -309,8 +308,6 @@ int64_t user_io_call (
         {
             return K_INVALID;
         }
-        keyboard_poll_sources();
-        keyboard_process();
         int key = terminal_read_key();
         if (key == K_AGAIN)
         {
