@@ -370,23 +370,24 @@ void process_input_event (
     const user_event_t *event
 )
 {
+    uint64_t flags = interrupts_save();
     process_t *task = input_owner;
-    if (!task || task->state != RUNNABLE)
+    if (task && task->state == RUNNABLE)
     {
-        return;
+        if (event->type == INPUT_RESET ||
+            task->event_head - task->event_tail ==
+                PROCESS_EVENT_SIZE)
+        {
+            task->event_tail = task->event_head;
+            task->reset_input = 1;
+        }
+        if (event->type != INPUT_RESET)
+        {
+            task->events[task->event_head++ %
+                         PROCESS_EVENT_SIZE] = *event;
+        }
     }
-    if (event->type == INPUT_RESET ||
-        task->event_head - task->event_tail ==
-            PROCESS_EVENT_SIZE)
-    {
-        task->event_tail = task->event_head;
-        task->reset_input = 1;
-    }
-    if (event->type != INPUT_RESET)
-    {
-        task->events[task->event_head++ %
-                     PROCESS_EVENT_SIZE] = *event;
-    }
+    interrupts_restore(flags);
 }
 
 static int focus_child (
@@ -418,46 +419,31 @@ static int focus_child (
     return K_NOENT;
 }
 
-static int64_t read_event (
-    uintptr_t address, size_t size
+static int next_event (
+    user_event_t *event
 )
 {
-    if (size != sizeof(user_event_t) ||
-        !user_buffer(
-            &current->space, address, size, VM_USER_WRITE
-        ))
-    {
-        return K_RANGE;
-    }
-    user_event_t event = {.type = INPUT_RESET};
     if (current->reset_input)
     {
         current->reset_input = 0;
+        *event = (user_event_t){.type = INPUT_RESET};
     }
     else if (current->event_head != current->event_tail)
     {
-        event = current->events[current->event_tail++ %
-                                PROCESS_EVENT_SIZE];
+        *event = current->events[current->event_tail++ %
+                                 PROCESS_EVENT_SIZE];
     }
     else
     {
         return K_AGAIN;
     }
-    memcpy((void *)address, &event, size);
     return 0;
 }
 
-static int64_t wait_child (
-    uint64_t pid, uintptr_t address, size_t size
+static int collect_child (
+    uint64_t pid, user_exit_t *result
 )
 {
-    if (size != sizeof(user_exit_t) ||
-        !user_buffer(
-            &current->space, address, size, VM_USER_WRITE
-        ))
-    {
-        return K_RANGE;
-    }
     for (unsigned i = 0; i < PROCESS_LIMIT; i++)
     {
         process_t *task = &processes[i];
@@ -468,12 +454,148 @@ static int64_t wait_child (
             {
                 return K_AGAIN;
             }
-            memcpy((void *)address, &task->result, size);
+            *result = task->result;
             task->state = UNUSED;
             return 0;
         }
     }
     return K_NOENT;
+}
+
+static int64_t spawn (
+    uintptr_t address
+)
+{
+    char path[FS_MAX_PATH];
+    int status =
+        user_copy_path(&current->space, address, path);
+    return status < 0 ? status : elf_spawn(path);
+}
+
+static int64_t read_event (
+    uintptr_t address, size_t size
+)
+{
+    user_event_t event;
+    if (size != sizeof(event) ||
+        !user_buffer(
+            &current->space, address, size, VM_USER_WRITE
+        ))
+    {
+        return K_RANGE;
+    }
+    int status = next_event(&event);
+    if (!status)
+    {
+        memcpy((void *)address, &event, sizeof(event));
+    }
+    return status;
+}
+
+static int64_t wait_child (
+    uint64_t pid, uintptr_t address, size_t size
+)
+{
+    user_exit_t result;
+    if (size != sizeof(result) ||
+        !user_buffer(
+            &current->space, address, size, VM_USER_WRITE
+        ))
+    {
+        return K_RANGE;
+    }
+    int status = collect_child(pid, &result);
+    if (!status)
+    {
+        memcpy((void *)address, &result, sizeof(result));
+    }
+    return status;
+}
+
+static int64_t process_v1_call (
+    interrupt_frame_t *frame
+)
+{
+    union
+    {
+        user_request_header_t header;
+        process_spawn_request_t spawn;
+        process_wait_request_t wait;
+        process_event_request_t event;
+        process_focus_request_t focus;
+    } request;
+    size_t expected;
+    unsigned permissions = 0;
+    switch (frame->rdi)
+    {
+    case PROCESS_SPAWN:
+        expected = sizeof(request.spawn);
+        break;
+    case PROCESS_WAIT:
+        expected = sizeof(request.wait);
+        permissions = VM_USER_WRITE;
+        break;
+    case PROCESS_YIELD:
+        expected = sizeof(request.header);
+        break;
+    case PROCESS_EVENT:
+        expected = sizeof(request.event);
+        permissions = VM_USER_WRITE;
+        break;
+    case PROCESS_FOCUS:
+        expected = sizeof(request.focus);
+        break;
+    default:
+        return K_INVALID;
+    }
+    int status = user_request(&current->space,
+                              frame->rsi,
+                              frame->rdx,
+                              &request,
+                              expected,
+                              PROCESS_API_VERSION,
+                              permissions);
+    if (status < 0)
+    {
+        return status;
+    }
+    switch (frame->rdi)
+    {
+    case PROCESS_SPAWN:
+        return spawn(request.spawn.path);
+    case PROCESS_WAIT:
+        status = collect_child(request.wait.pid,
+                               &request.wait.result);
+        if (!status)
+        {
+            memcpy((void *)frame->rsi,
+                   &request.wait,
+                   sizeof(request.wait));
+        }
+        return status;
+    case PROCESS_YIELD:
+        frame->rax = 0;
+        process_preempt(frame);
+        return 0;
+    case PROCESS_EVENT:
+        status = next_event(&request.event.event);
+        if (!status)
+        {
+            memcpy((void *)frame->rsi,
+                   &request.event,
+                   sizeof(request.event));
+        }
+        else if (status == K_AGAIN && !timer_preemptive())
+        {
+            frame->rax = K_AGAIN;
+            process_preempt(frame);
+        }
+        return status;
+    case PROCESS_FOCUS:
+        return focus_child(request.focus.pid);
+    default:
+        return K_INVALID;
+    }
 }
 
 int process_interrupt (
@@ -515,15 +637,8 @@ int process_interrupt (
             frame->rax = current->pid;
             return 1;
         case USER_SPAWN:
-        {
-            char path[FS_MAX_PATH];
-            int status = user_copy_path(&current->space,
-                                        frame->rdi,
-                                        path);
-            frame->rax =
-                status < 0 ? status : elf_spawn(path);
+            frame->rax = spawn(frame->rdi);
             return 1;
-        }
         case USER_WAIT:
             frame->rax = wait_child(frame->rdi,
                                     frame->rsi,
@@ -533,6 +648,22 @@ int process_interrupt (
             frame->rax = 0;
             process_preempt(frame);
             return 1;
+        case USER_PROCESS_V1:
+            frame->rax = process_v1_call(frame);
+            return 1;
+        case USER_GRAPHICS_V1:
+        {
+            const surface_caller_t caller = {
+                .surfaces = &current->surfaces,
+                .space = &current->space,
+                .pid = current->pid,
+                .parent = current->parent,
+                .foreground = current == foreground};
+            frame->rax = surface_v1_call(
+                &caller, frame->rdi, frame->rsi, frame->rdx
+            );
+            return 1;
+        }
         case USER_SURFACE:
             frame->rax = surface_call(&current->surfaces,
                                       &current->space,

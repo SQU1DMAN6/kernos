@@ -8,6 +8,7 @@
 #define PAGE_DEVICE 0x18ULL
 #define PAGE_LARGE 0x80ULL
 #define PAGE_PAT 0x80ULL
+#define PAGE_BORROWED (1ULL << 9)
 #define LARGE_PAGE_PAT 0x1000ULL
 #define LARGE_PAGE_SIZE (512 * PAGE_SIZE)
 #define PAGE_ADDRESS 0x000FFFFFFFFFF000ULL
@@ -387,7 +388,8 @@ static void release_tree (
         uint64_t *table = (void *)(uintptr_t)physical;
         for (unsigned i = 0; i < 512; i++)
         {
-            if (table[i] & PAGE_PRESENT)
+            if ((table[i] & PAGE_PRESENT) &&
+                (level > 1 || !(table[i] & PAGE_BORROWED)))
             {
                 release_tree(table[i] & PAGE_ADDRESS,
                              level - 1);
@@ -488,7 +490,7 @@ static void prune_user_tables (
     }
 }
 
-int vm_user_alloc (
+static uint64_t *prepare_user_leaf (
     vm_space_t *space, uintptr_t address, unsigned flags
 )
 {
@@ -504,7 +506,16 @@ int vm_user_alloc (
         refresh_user_page(space, address);
         return 0;
     }
-    if (*entry)
+    return *entry ? 0 : entry;
+}
+
+int vm_user_alloc (
+    vm_space_t *space, uintptr_t address, unsigned flags
+)
+{
+    uint64_t *entry =
+        prepare_user_leaf(space, address, flags);
+    if (!entry)
     {
         return 0;
     }
@@ -525,6 +536,26 @@ int vm_user_alloc (
     return 1;
 }
 
+int vm_user_map_readonly (
+    vm_space_t *space, uintptr_t address, uint64_t physical
+)
+{
+    if (!vm_nx_supported() || physical < PAGE_SIZE ||
+        physical >= address_limit ||
+        (physical & (PAGE_SIZE - 1)))
+    {
+        return 0;
+    }
+    uint64_t *entry = prepare_user_leaf(space, address, 0);
+    if (!entry)
+    {
+        return 0;
+    }
+    *entry = physical | user_flags(0) | PAGE_BORROWED;
+    refresh_user_page(space, address);
+    return 1;
+}
+
 int vm_user_protect (
     vm_space_t *space, uintptr_t address, unsigned flags
 )
@@ -534,7 +565,8 @@ int vm_user_protect (
         return 0;
     }
     uint64_t *entry = leaf_for(space->root, address, 0);
-    if (!entry || !(*entry & PAGE_PRESENT))
+    if (!entry || !(*entry & PAGE_PRESENT) ||
+        (*entry & PAGE_BORROWED))
     {
         return 0;
     }
@@ -556,11 +588,12 @@ int vm_user_unmap (
     {
         return 0;
     }
-    uint64_t physical = *entry & PAGE_ADDRESS;
+    uint64_t old = *entry;
     *entry = 0;
     prune_user_tables(space, address);
     refresh_user_page(space, address);
-    return pmm_free(physical, 1);
+    return (old & PAGE_BORROWED) ||
+           pmm_free(old & PAGE_ADDRESS, 1);
 }
 
 void *vm_user_translate (

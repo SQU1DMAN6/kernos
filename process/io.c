@@ -37,6 +37,33 @@ int user_buffer (
     return 1;
 }
 
+int user_request (
+    const vm_space_t *space,
+    uintptr_t address,
+    size_t size,
+    void *request,
+    size_t expected,
+    unsigned version,
+    unsigned permissions
+)
+{
+    if (size != expected)
+    {
+        return K_INVALID;
+    }
+    if (!user_buffer(space, address, size, permissions))
+    {
+        return K_RANGE;
+    }
+    memcpy(request, (const void *)address, size);
+    const user_request_header_t *header = request;
+    if (header->size != size || header->flags)
+    {
+        return K_INVALID;
+    }
+    return header->version == version ? 0 : K_UNSUPPORTED;
+}
+
 int user_copy_path (
     const vm_space_t *space,
     uintptr_t address,

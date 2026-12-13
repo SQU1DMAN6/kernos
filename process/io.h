@@ -17,6 +17,13 @@ int user_buffer (const vm_space_t *space,
                  uintptr_t address,
                  size_t size,
                  unsigned flags);
+int user_request (const vm_space_t *space,
+                  uintptr_t address,
+                  size_t size,
+                  void *request,
+                  size_t expected,
+                  unsigned version,
+                  unsigned permissions);
 int64_t user_io_call (user_io_t *io,
                       const vm_space_t *space,
                       uint64_t call,

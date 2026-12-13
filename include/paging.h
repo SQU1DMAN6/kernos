@@ -49,6 +49,10 @@ void vm_space_activate (const vm_space_t *space);
 int vm_user_alloc (vm_space_t *space,
                    uintptr_t address,
                    unsigned flags);
+// The caller keeps ownership of the backing frame.
+int vm_user_map_readonly (vm_space_t *space,
+                          uintptr_t address,
+                          uint64_t physical);
 int vm_user_protect (vm_space_t *space,
                      uintptr_t address,
                      unsigned flags);

@@ -130,3 +130,10 @@ $(BUILD)/test-graphics-framebuffer-%: $(OBJECTS) $(BUILD)/graphics-framebuffer-%
 .PHONY: qemu-graphics-test
 qemu-graphics-test: iso $(BUILD)/test-graphics-framebuffer-15 $(BUILD)/test-graphics-framebuffer-32
 	python3 tools/qemu_092.py --output evidence/evidence-v0.9/0.9.2
+
+QEMU_093_EVIDENCE ?= evidence/evidence-v0.9/0.9.3
+
+.PHONY: qemu-graphics-api-test
+qemu-graphics-api-test: iso $(BUILD)/test-graphics-framebuffer-15 $(BUILD)/test-graphics-framebuffer-32
+	python3 tools/qemu_093.py --output "$(QEMU_093_EVIDENCE)/api"
+	python3 tools/qemu_092.py --output "$(QEMU_093_EVIDENCE)/framebuffer"

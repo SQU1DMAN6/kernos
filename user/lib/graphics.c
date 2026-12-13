@@ -1,7 +1,6 @@
 #include "graphics.h"
 #include "../../include/status.h"
 #include "../../include/string.h"
-#include "../../include/user_services.h"
 #include "../kernos.h"
 
 static uint32_t min (
@@ -18,8 +17,8 @@ static uint32_t max (
     return left > right ? left : right;
 }
 
-static surface_rect_t clip (
-    const gfx_surface_t *surface, surface_rect_t rect
+static gfx_rect_t clip (
+    const gfx_surface_t *surface, gfx_rect_t rect
 )
 {
     int64_t x = rect.x < 0 ? 0 : rect.x;
@@ -31,52 +30,133 @@ static surface_rect_t clip (
         bottom > surface->height ? surface->height : bottom;
     if (x >= right || y >= bottom)
     {
-        return (surface_rect_t){0};
+        return (gfx_rect_t){0};
     }
-    return (surface_rect_t){x, y, right - x, bottom - y};
+    return (gfx_rect_t){x, y, right - x, bottom - y};
 }
 
-static int handle_call (
+static int64_t handle_call (
     unsigned operation, uint64_t handle
 )
 {
-    return kernos_call(
-        USER_SURFACE, operation, &handle, sizeof(handle)
-    );
+    const gfx_handle_request_t request = {
+        .header = GFX_REQUEST(gfx_handle_request_t),
+        .handle = handle};
+    return kernos_call(USER_GRAPHICS_V1,
+                       operation,
+                       &request,
+                       sizeof(request));
 }
 
 int gfx_display_info (
-    surface_display_t *display
+    gfx_display_t *display
 )
 {
-    return kernos_call(USER_SURFACE,
-                       SURFACE_DISPLAY,
-                       display,
-                       sizeof(*display));
+    gfx_display_request_t request = {
+        .header = GFX_REQUEST(gfx_display_request_t)};
+    int status = kernos_call(USER_GRAPHICS_V1,
+                             GFX_DISPLAY_INFO,
+                             &request,
+                             sizeof(request));
+    if (!status)
+    {
+        *display = request.display;
+    }
+    return status;
+}
+
+int gfx_info (
+    uint64_t handle, gfx_info_request_t *info
+)
+{
+    gfx_info_request_t request = {
+        .header = GFX_REQUEST(gfx_info_request_t),
+        .handle = handle};
+    int status = kernos_call(USER_GRAPHICS_V1,
+                             GFX_SURFACE_INFO,
+                             &request,
+                             sizeof(request));
+    if (!status)
+    {
+        *info = request;
+    }
+    return status;
+}
+
+int64_t gfx_session (
+    unsigned operation
+)
+{
+    const user_request_header_t request =
+        GFX_REQUEST(user_request_header_t);
+    return kernos_call(USER_GRAPHICS_V1,
+                       operation,
+                       &request,
+                       sizeof(request));
+}
+
+int64_t gfx_publish (
+    unsigned operation, uint64_t handle, uint64_t session
+)
+{
+    const gfx_publish_request_t request = {
+        .header = GFX_REQUEST(gfx_publish_request_t),
+        .handle = handle,
+        .session = session};
+    return kernos_call(USER_GRAPHICS_V1,
+                       operation,
+                       &request,
+                       sizeof(request));
+}
+
+int64_t gfx_next_view (
+    uint64_t after
+)
+{
+    return handle_call(GFX_VIEW_NEXT, after);
+}
+
+int gfx_view_map (
+    uint64_t handle, const uint32_t **pixels
+)
+{
+    int64_t address = handle_call(GFX_SURFACE_MAP, handle);
+    if (address < 0)
+    {
+        return address;
+    }
+    *pixels = (const uint32_t *)(uintptr_t)address;
+    return 0;
+}
+
+int gfx_view_unmap (
+    uint64_t handle
+)
+{
+    return handle_call(GFX_VIEW_UNMAP, handle);
 }
 
 int gfx_create (
     gfx_surface_t *surface, uint32_t width, uint32_t height
 )
 {
-    const surface_create_t request = {.width = width,
-                                      .height = height,
-                                      .format =
-                                          SURFACE_BGRA8888};
-    int64_t handle = kernos_call(USER_SURFACE,
-                                 SURFACE_CREATE,
+    const gfx_create_request_t request = {
+        .header = GFX_REQUEST(gfx_create_request_t),
+        .width = width,
+        .height = height,
+        .format = GFX_BGRA8888};
+    int64_t handle = kernos_call(USER_GRAPHICS_V1,
+                                 GFX_SURFACE_CREATE,
                                  &request,
                                  sizeof(request));
     if (handle < 0)
     {
         return handle;
     }
-    int64_t address = kernos_call(
-        USER_SURFACE, SURFACE_MAP, &handle, sizeof(handle)
-    );
+    int64_t address = handle_call(GFX_SURFACE_MAP, handle);
     if (address < 0)
     {
-        handle_call(SURFACE_DESTROY, handle);
+        handle_call(GFX_SURFACE_DESTROY, handle);
         return address;
     }
     *surface = (gfx_surface_t){
@@ -92,7 +172,7 @@ int gfx_destroy (
 )
 {
     int status =
-        handle_call(SURFACE_DESTROY, surface->handle);
+        handle_call(GFX_SURFACE_DESTROY, surface->handle);
     if (!status)
     {
         *surface = (gfx_surface_t){0};
@@ -104,14 +184,37 @@ int gfx_acquire (
     const gfx_surface_t *surface
 )
 {
-    return handle_call(SURFACE_ACQUIRE, surface->handle);
+    return handle_call(GFX_DISPLAY_ACQUIRE,
+                       surface->handle);
 }
 
 int gfx_release (
     const gfx_surface_t *surface
 )
 {
-    return handle_call(SURFACE_RELEASE, surface->handle);
+    return handle_call(GFX_DISPLAY_RELEASE,
+                       surface->handle);
+}
+
+int gfx_view_read (
+    uint64_t handle,
+    gfx_rect_t source,
+    void *destination,
+    uint64_t capacity,
+    uint32_t pitch
+)
+{
+    const gfx_read_request_t request = {
+        .header = GFX_REQUEST(gfx_read_request_t),
+        .handle = handle,
+        .destination = (uintptr_t)destination,
+        .capacity = capacity,
+        .source = source,
+        .pitch = pitch};
+    return kernos_call(USER_GRAPHICS_V1,
+                       GFX_VIEW_READ,
+                       &request,
+                       sizeof(request));
 }
 
 uint32_t gfx_bgra (
@@ -123,7 +226,7 @@ uint32_t gfx_bgra (
 }
 
 void gfx_damage (
-    gfx_surface_t *surface, surface_rect_t rect
+    gfx_surface_t *surface, gfx_rect_t rect
 )
 {
     rect = clip(surface, rect);
@@ -133,7 +236,7 @@ void gfx_damage (
     }
     for (unsigned i = 0; i < surface->damage_count; i++)
     {
-        surface_rect_t previous = surface->damage[i];
+        gfx_rect_t previous = surface->damage[i];
         if (previous.x <= rect.x && previous.y <= rect.y &&
             previous.x + previous.width >=
                 rect.x + rect.width &&
@@ -147,7 +250,7 @@ void gfx_damage (
     {
         for (unsigned i = 0; i < surface->damage_count; i++)
         {
-            surface_rect_t previous = surface->damage[i];
+            gfx_rect_t previous = surface->damage[i];
             uint32_t x = min(rect.x, previous.x);
             uint32_t y = min(rect.y, previous.y);
             uint32_t right =
@@ -156,8 +259,8 @@ void gfx_damage (
             uint32_t bottom =
                 max(rect.y + rect.height,
                     previous.y + previous.height);
-            rect = (surface_rect_t){
-                x, y, right - x, bottom - y};
+            rect =
+                (gfx_rect_t){x, y, right - x, bottom - y};
         }
         surface->damage_count = 0;
     }
@@ -170,11 +273,12 @@ int gfx_present (
 {
     for (unsigned i = 0; i < surface->damage_count; i++)
     {
-        const surface_commit_t request = {
+        const gfx_commit_request_t request = {
+            .header = GFX_REQUEST(gfx_commit_request_t),
             .handle = surface->handle,
-            .rect = surface->damage[i]};
-        int status = kernos_call(USER_SURFACE,
-                                 SURFACE_COMMIT,
+            .damage = surface->damage[i]};
+        int status = kernos_call(USER_GRAPHICS_V1,
+                                 GFX_SURFACE_COMMIT,
                                  &request,
                                  sizeof(request));
         if (status < 0)
@@ -193,13 +297,11 @@ void gfx_pixel (
     uint32_t colour
 )
 {
-    gfx_fill(surface, (surface_rect_t){x, y, 1, 1}, colour);
+    gfx_fill(surface, (gfx_rect_t){x, y, 1, 1}, colour);
 }
 
 void gfx_fill (
-    gfx_surface_t *surface,
-    surface_rect_t rect,
-    uint32_t colour
+    gfx_surface_t *surface, gfx_rect_t rect, uint32_t colour
 )
 {
     rect = clip(surface, rect);
@@ -252,11 +354,11 @@ void gfx_copy (
     int32_t x,
     int32_t y,
     const gfx_surface_t *source,
-    surface_rect_t rect,
+    gfx_rect_t rect,
     int blend
 )
 {
-    surface_rect_t from = clip(source, rect);
+    gfx_rect_t from = clip(source, rect);
     if (!from.width)
     {
         return;
@@ -271,10 +373,9 @@ void gfx_copy (
     // Clipping the source only moves the destination origin
     // right and down. The display bounds above keep the
     // casts in range.
-    surface_rect_t to = clip(
-        destination,
-        (surface_rect_t){dx, dy, from.width, from.height}
-    );
+    gfx_rect_t to =
+        clip(destination,
+             (gfx_rect_t){dx, dy, from.width, from.height});
     if (!to.width)
     {
         return;
@@ -308,9 +409,9 @@ void gfx_copy (
 
 int gfx_scale (
     gfx_surface_t *destination,
-    surface_rect_t area,
+    gfx_rect_t area,
     const gfx_surface_t *source,
-    surface_rect_t rect,
+    gfx_rect_t rect,
     int blend
 )
 {
@@ -322,7 +423,7 @@ int gfx_scale (
     {
         return K_INVALID;
     }
-    surface_rect_t to = clip(destination, area);
+    gfx_rect_t to = clip(destination, area);
     if (!to.width)
     {
         return 0;

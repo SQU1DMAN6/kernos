@@ -2,6 +2,7 @@
 #define KERNOS_USER_SERVICES_H
 
 #include "file_ops.h"
+#include "process_api.h"
 #include "system.h"
 
 enum
@@ -23,32 +24,6 @@ enum
     USER_FOCUS,
     USER_SURFACE
 };
-
-typedef struct
-{
-    uint64_t vector, error, rip, address;
-    int32_t status, faulted;
-} user_exit_t;
-
-enum
-{
-    INPUT_KEY = 1,
-    INPUT_POINTER,
-    INPUT_RESET,
-    INPUT_PRESS = 1,
-    INPUT_REPEAT = 2,
-    INPUT_SHIFT = 1,
-    INPUT_CTRL = 2,
-    INPUT_ALT = 4,
-    INPUT_SUPER = 8
-};
-
-typedef struct
-{
-    uint32_t type, code, flags, modifiers;
-    int32_t x, y, wheel;
-    uint32_t buttons;
-} user_event_t;
 
 typedef struct
 {
