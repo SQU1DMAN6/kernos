@@ -6,7 +6,8 @@
 enum
 {
     USER_GRAPHICS_V1 = 21,
-    USER_PROCESS_V1 = 22
+    USER_PROCESS_V1 = 22,
+    USER_FILE_V1 = 23
 };
 
 typedef struct

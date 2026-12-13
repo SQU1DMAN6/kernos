@@ -3,6 +3,8 @@
 
 #include "surface.h"
 
+int surface_session_owner (const process_surfaces_t *owner);
+
 typedef struct
 {
     uint64_t handle, owner_pid;

@@ -30,6 +30,10 @@ int64_t user_io_call (user_io_t *io,
                       uintptr_t a,
                       uintptr_t b,
                       uintptr_t c);
+int64_t user_file_v1 (const vm_space_t *space,
+                      uint64_t operation,
+                      uintptr_t address,
+                      size_t size);
 void user_io_close (user_io_t *io);
 
 #endif

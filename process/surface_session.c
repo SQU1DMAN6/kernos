@@ -1,5 +1,6 @@
 #include "surface_session.h"
 #include "../include/pmm.h"
+#include "../include/process.h"
 #include "../include/serial.h"
 #include "../include/status.h"
 
@@ -15,6 +16,13 @@ static struct
     vm_space_t *space;
     surface_view_t views[VIEW_SLOTS];
 } session;
+
+int surface_session_owner (
+    const process_surfaces_t *owner
+)
+{
+    return session.owner == owner;
+}
 
 int64_t surface_session_begin (
     const surface_caller_t *caller
@@ -91,6 +99,7 @@ int surface_session_end (
     {
         revoke_view(&session.views[i]);
     }
+    process_release_routed_input();
     surface_release_display(owner);
     session.id = session.pid = 0;
     session.owner = 0;

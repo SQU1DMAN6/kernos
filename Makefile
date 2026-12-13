@@ -41,7 +41,7 @@ compile_commands.json: Makefile $(SOURCES) $(USER_SOURCES)
 	@printf '%s\n' $(SOURCES) $(USER_SOURCES) | python3 -c 'import json, os, sys; print(json.dumps([{"directory": os.getcwd(), "file": f, "command": "$(CC) " + ("$(USER_CFLAGS)" if f.startswith("user/") else "$(CFLAGS)") + " -c " + f} for f in sys.stdin.read().splitlines()], indent=2))' > $@
 
 clangd-check: compile_commands.json
-	@set -e; for file in $(SOURCES) $(USER_SOURCES) $(wildcard fs/*.h include/*.h user/*.h process/*.h user/lib/*.h); do \
+	@set -e; for file in $(SOURCES) $(USER_SOURCES) $(wildcard fs/*.h include/*.h user/*.h process/*.h user/lib/*.h user/scallop/*.h); do \
 		printf 'clangd %s\n' "$$file"; \
 		clangd --tweaks=none --check="$$file" --compile-commands-dir=. --log=error; \
 	done
@@ -137,3 +137,27 @@ QEMU_093_EVIDENCE ?= evidence/evidence-v0.9/0.9.3
 qemu-graphics-api-test: iso $(BUILD)/test-graphics-framebuffer-15 $(BUILD)/test-graphics-framebuffer-32
 	python3 tools/qemu_093.py --output "$(QEMU_093_EVIDENCE)/api"
 	python3 tools/qemu_092.py --output "$(QEMU_093_EVIDENCE)/framebuffer"
+
+QEMU_094_EVIDENCE ?= evidence/evidence-v0.9/0.9.4
+
+.PHONY: qemu-scallop-test test-hid-pointer
+qemu-scallop-test: iso
+	python3 tools/qemu_094.py --output "$(QEMU_094_EVIDENCE)/scallop"
+
+test-hid-pointer:
+	mkdir -p $(BUILD)
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -fsanitize=undefined tools/test_hid_pointer.c drivers/hid_pointer.c -o $(BUILD)/test-hid-pointer
+	$(BUILD)/test-hid-pointer
+
+$(BUILD)/i2c-descriptor-fixture.o: tools/i2c_pointer_fixture.asm doc/archftrhardware/syna3132-report-descriptor.bin
+	mkdir -p $(dir $@)
+	nasm -f elf64 $< -o $@
+
+$(BUILD)/test-i2c-pointer: $(OBJECTS) $(BUILD)/tools/i2c_pointer_fixture.o $(BUILD)/i2c-descriptor-fixture.o link.ld
+	$(LD) -m elf_x86_64 -T link.ld --wrap=elitebook_touchpad_bind $(filter %.o,$^) -o $@
+
+.PHONY: test-elitebook-gpio
+test-elitebook-gpio:
+	mkdir -p $(BUILD)
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -fsanitize=undefined tools/test_elitebook_gpio.c arch/x86_64/elitebook_gpio.c -o $(BUILD)/test-elitebook-gpio
+	$(BUILD)/test-elitebook-gpio doc/archftrhardware/dsdt.dat

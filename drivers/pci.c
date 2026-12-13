@@ -298,3 +298,28 @@ uint16_t pci_update_command (
     write_port32(CONFIG_ADDRESS, saved);
     return value;
 }
+
+void pci_write_config16 (
+    const pci_device_t *device,
+    unsigned offset,
+    uint16_t value
+)
+{
+    if (offset >= 256 || (offset & 1))
+    {
+        return;
+    }
+    volatile uint8_t *window =
+        config_windows[device - devices];
+    if (window)
+    {
+        *(volatile uint16_t *)(window + offset) = value;
+        return;
+    }
+
+    uint32_t saved = read_port32(CONFIG_ADDRESS);
+    write_port32(CONFIG_ADDRESS,
+                 port_config_address(device, offset & ~3U));
+    write_port16(CONFIG_DATA + (offset & 2), value);
+    write_port32(CONFIG_ADDRESS, saved);
+}

@@ -77,4 +77,16 @@ static inline int proc_focus (
                        sizeof(request));
 }
 
+static inline int proc_idle (
+    void
+)
+{
+    const user_request_header_t request =
+        PROCESS_REQUEST(user_request_header_t);
+    return kernos_call(USER_PROCESS_V1,
+                       PROCESS_IDLE,
+                       &request,
+                       sizeof(request));
+}
+
 #endif

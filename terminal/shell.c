@@ -13,6 +13,7 @@
 #include "../include/string.h"
 #include "../include/system.h"
 #include "../include/terminal.h"
+#include "../include/touchpad.h"
 #include "../include/xhci.h"
 
 static char command_history[COMMAND_HISTORY_SIZE]
@@ -296,6 +297,28 @@ static void print_input_stats (
     kprint_uint(xhci_keyboard_count());
     kprint(", USB reports: ");
     kprint_uint(xhci_keyboard_reports());
+    xhci_pointer_stats_t pointer = xhci_pointer_stats();
+    kprint("\nUSB pointer transfers: ");
+    kprint_uint(pointer.transfers);
+    kprint(", decoded: ");
+    kprint_uint(pointer.decoded);
+    kprint(", resets: ");
+    kprint_uint(pointer.resets);
+    kprint("\nUSB pointer motion: ");
+    kprint_uint(pointer.motion);
+    kprint(", held-button reports: ");
+    kprint_uint(pointer.buttons);
+    touchpad_stats_t touchpad = touchpad_stats();
+    kprint("\nI2C touchpad: ");
+    kprint(touchpad.status);
+    kprint("\nI2C reports: ");
+    kprint_uint(touchpad.reports);
+    kprint(", ignored: ");
+    kprint_uint(touchpad.ignored);
+    kprint(", errors: ");
+    kprint_uint(touchpad.errors);
+    kprint(", resets: ");
+    kprint_uint(touchpad.resets);
     kprint("\nGlyphs drawn: ");
     kprint_uint(terminal_rendered_cells());
     kprintln();

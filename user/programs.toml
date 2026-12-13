@@ -16,3 +16,7 @@
 "apps/tests/graphics_probe.elf" = ["user/tests/graphics_probe.c", "user/lib/graphics.c", "lib/string.c"]
 "apps/tests/graphics_client.elf" = ["user/tests/graphics_client.c"]
 "apps/tests/graphics_session_probe.elf" = ["user/tests/graphics_session_probe.c", "user/lib/graphics.c", "lib/string.c"]
+"system/bin/scallop.elf" = ["user/scallop/main.c", "user/scallop/render.c", "user/scallop/launcher.c", "user/lib/graphics.c", "fonts/kernos8x16.c", "lib/string.c"]
+"system/bin/InputPad.elf" = ["user/scallop/client.c", "user/lib/graphics.c", "lib/string.c"]
+"system/bin/Palette.elf" = ["user/scallop/client.c", "user/lib/graphics.c", "lib/string.c"]
+"apps/tests/scallop-fixture.elf" = ["user/scallop/client.c", "user/lib/graphics.c", "lib/string.c"]

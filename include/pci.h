@@ -19,6 +19,9 @@ typedef struct
 void pci_init (void);
 uint32_t pci_read_config32 (const pci_device_t *device,
                             unsigned offset);
+void pci_write_config16 (const pci_device_t *device,
+                         unsigned offset,
+                         uint16_t value);
 uint16_t pci_update_command (const pci_device_t *device,
                              uint16_t set,
                              uint16_t clear);

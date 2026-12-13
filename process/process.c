@@ -1,4 +1,5 @@
 #include "../include/process.h"
+#include "../include/clock.h"
 #include "../include/elf.h"
 #include "../include/io.h"
 #include "../include/keyboard.h"
@@ -10,6 +11,7 @@
 #include "../include/timer.h"
 #include "io.h"
 #include "surface.h"
+#include "surface_session.h"
 
 #define KERNEL_STACK_PAGES 8
 #define PROCESS_INPUT_SIZE 128
@@ -42,14 +44,19 @@ typedef struct
     user_event_t events[PROCESS_EVENT_SIZE];
     unsigned event_head, event_tail;
     int reset_input;
+    uint64_t idle_until;
 } process_t;
 
 static process_t processes[PROCESS_LIMIT];
 static process_t *current, *foreground, *input_owner;
+static process_t *forward_target;
+static int routed_input;
 static uint64_t next_pid = 1;
 static unsigned next_slot;
 static _Alignas(16) uint8_t initial_fp[512];
 static int fp_ready;
+static void queue_event (process_t *task,
+                         const user_event_t *event);
 
 extern void
 arch_enter_user (const interrupt_frame_t *frame);
@@ -153,6 +160,15 @@ static void reap (
     process_t *task
 )
 {
+    if (task == foreground)
+    {
+        routed_input = 0;
+        forward_target = 0;
+    }
+    if (forward_target == task)
+    {
+        forward_target = 0;
+    }
     if (input_owner == task)
     {
         input_owner = task == foreground ? 0 : foreground;
@@ -201,6 +217,12 @@ int process_pump (
         {
             continue;
         }
+        if (task->idle_until &&
+            clock_ms() < task->idle_until)
+        {
+            continue;
+        }
+        task->idle_until = 0;
         next_slot = (slot + 1) % PROCESS_LIMIT;
         uintptr_t flags = interrupts_save();
         current = task;
@@ -226,6 +248,19 @@ int process_pump (
         return 1;
     }
     return 0;
+}
+
+void process_release_routed_input (
+    void
+)
+{
+    if (routed_input)
+    {
+        const user_event_t reset = {.type = INPUT_RESET};
+        queue_event(forward_target, &reset);
+        forward_target = 0;
+        routed_input = 0;
+    }
 }
 
 void process_preempt (
@@ -258,10 +293,23 @@ int process_enter (
     input_owner = foreground;
     while (foreground->state != EXITED)
     {
-        process_pump();
+        int dispatched = process_pump();
+        uint64_t tick = timer_ticks;
         keyboard_poll_sources();
         keyboard_process();
         render_terminal();
+        if (timer_preemptive() && !dispatched &&
+            foreground->state != EXITED)
+        {
+            // The scheduler timer also wakes this loop for
+            // polled devices.
+            uint64_t flags = interrupts_save();
+            if (tick == timer_ticks && !keyboard_pending())
+            {
+                __asm__ volatile("sti; hlt" ::: "memory");
+            }
+            interrupts_restore(flags);
+        }
     }
     *result = foreground->result;
     foreground->state = UNUSED;
@@ -366,28 +414,56 @@ static int64_t console_read (
     return count;
 }
 
+static void queue_event (
+    process_t *task, const user_event_t *event
+)
+{
+    if (!task || task->state != RUNNABLE)
+    {
+        return;
+    }
+    task->idle_until = 0;
+    if (event->type == INPUT_RESET ||
+        task->event_head - task->event_tail ==
+            PROCESS_EVENT_SIZE)
+    {
+        task->event_tail = task->event_head;
+        task->reset_input = 1;
+    }
+    if (event->type != INPUT_RESET)
+    {
+        task->events[task->event_head++ %
+                     PROCESS_EVENT_SIZE] = *event;
+    }
+}
+
 void process_input_event (
     const user_event_t *event
 )
 {
     uint64_t flags = interrupts_save();
-    process_t *task = input_owner;
-    if (task && task->state == RUNNABLE)
+    queue_event(input_owner, event);
+    if (routed_input && event->type == INPUT_RESET)
     {
-        if (event->type == INPUT_RESET ||
-            task->event_head - task->event_tail ==
-                PROCESS_EVENT_SIZE)
-        {
-            task->event_tail = task->event_head;
-            task->reset_input = 1;
-        }
-        if (event->type != INPUT_RESET)
-        {
-            task->events[task->event_head++ %
-                         PROCESS_EVENT_SIZE] = *event;
-        }
+        queue_event(forward_target, event);
     }
     interrupts_restore(flags);
+}
+
+static process_t *live_child (
+    uint64_t pid
+)
+{
+    for (unsigned i = 0; i < PROCESS_LIMIT; i++)
+    {
+        process_t *task = &processes[i];
+        if (task->state == RUNNABLE && task->pid == pid &&
+            task->parent == current->pid)
+        {
+            return task;
+        }
+    }
+    return 0;
 }
 
 static int focus_child (
@@ -398,25 +474,100 @@ static int focus_child (
     {
         return K_BUSY;
     }
-    for (unsigned i = 0; i < PROCESS_LIMIT; i++)
+    process_t *task =
+        pid == current->pid ? current : live_child(pid);
+    if (!task)
     {
-        process_t *task = &processes[i];
-        if (task->state == RUNNABLE && task->pid == pid &&
-            (task == current ||
-             task->parent == current->pid))
+        return K_NOENT;
+    }
+    const user_event_t reset = {.type = INPUT_RESET};
+    if (routed_input)
+    {
+        if (!surface_session_owner(&current->surfaces))
         {
-            if (task != input_owner)
-            {
-                process_input_event(&(user_event_t){
-                    .type = INPUT_RESET});
-                input_owner = task;
-                process_input_event(&(user_event_t){
-                    .type = INPUT_RESET});
-            }
-            return 0;
+            return K_BUSY;
+        }
+        process_t *target = task == current ? 0 : task;
+        if (target != forward_target)
+        {
+            queue_event(forward_target, &reset);
+            forward_target = target;
+            queue_event(forward_target, &reset);
         }
     }
-    return K_NOENT;
+    else if (task != input_owner)
+    {
+        queue_event(input_owner, &reset);
+        input_owner = task;
+        queue_event(task, &reset);
+    }
+    return 0;
+}
+
+static int route_input (
+    void
+)
+{
+    if (current != foreground ||
+        !surface_session_owner(&current->surfaces))
+    {
+        return K_BUSY;
+    }
+    if (!routed_input)
+    {
+        focus_child(current->pid);
+        routed_input = 1;
+    }
+    return 0;
+}
+
+static int forward_event (
+    const user_event_t *event
+)
+{
+    if (!routed_input || current != foreground ||
+        !surface_session_owner(&current->surfaces))
+    {
+        return K_BUSY;
+    }
+    if (!forward_target ||
+        forward_target->state != RUNNABLE)
+    {
+        return K_NOENT;
+    }
+    if (event->type == INPUT_KEY)
+    {
+        if (event->code > 0x17F || (event->code & 0x80) ||
+            event->flags > (INPUT_PRESS | INPUT_REPEAT) ||
+            event->flags == INPUT_REPEAT ||
+            (event->modifiers & ~15U) || event->x ||
+            event->y || event->wheel || event->buttons)
+        {
+            return K_INVALID;
+        }
+    }
+    else if (event->type != INPUT_POINTER ||
+             event->buttons > 7 || event->code ||
+             event->modifiers || event->flags)
+    {
+        return K_INVALID;
+    }
+    queue_event(forward_target, event);
+    return 0;
+}
+
+static int terminate_child (
+    uint64_t pid
+)
+{
+    process_t *task = live_child(pid);
+    if (!task)
+    {
+        return K_NOENT;
+    }
+    task->result.status = 143;
+    task->state = EXITING;
+    return 0;
 }
 
 static int next_event (
@@ -536,13 +687,19 @@ static int64_t process_v1_call (
         permissions = VM_USER_WRITE;
         break;
     case PROCESS_YIELD:
+    case PROCESS_ROUTE_INPUT:
+    case PROCESS_IDLE:
         expected = sizeof(request.header);
         break;
     case PROCESS_EVENT:
         expected = sizeof(request.event);
         permissions = VM_USER_WRITE;
         break;
+    case PROCESS_FORWARD_EVENT:
+        expected = sizeof(request.event);
+        break;
     case PROCESS_FOCUS:
+    case PROCESS_TERMINATE:
         expected = sizeof(request.focus);
         break;
     default:
@@ -573,6 +730,15 @@ static int64_t process_v1_call (
                    sizeof(request.wait));
         }
         return status;
+    case PROCESS_IDLE:
+        if (timer_preemptive() && !current->reset_input &&
+            current->event_head == current->event_tail)
+        {
+            current->idle_until = clock_ms() + 10;
+        }
+        frame->rax = 0;
+        process_preempt(frame);
+        return 0;
     case PROCESS_YIELD:
         frame->rax = 0;
         process_preempt(frame);
@@ -593,6 +759,12 @@ static int64_t process_v1_call (
         return status;
     case PROCESS_FOCUS:
         return focus_child(request.focus.pid);
+    case PROCESS_ROUTE_INPUT:
+        return route_input();
+    case PROCESS_FORWARD_EVENT:
+        return forward_event(&request.event.event);
+    case PROCESS_TERMINATE:
+        return terminate_child(request.focus.pid);
     default:
         return K_INVALID;
     }
@@ -647,6 +819,12 @@ int process_interrupt (
         case USER_YIELD:
             frame->rax = 0;
             process_preempt(frame);
+            return 1;
+        case USER_FILE_V1:
+            frame->rax = user_file_v1(&current->space,
+                                      frame->rdi,
+                                      frame->rsi,
+                                      frame->rdx);
             return 1;
         case USER_PROCESS_V1:
             frame->rax = process_v1_call(frame);

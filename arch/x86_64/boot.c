@@ -1,4 +1,5 @@
 #include "../../include/boot.h"
+#include "../../include/disk_endian.h"
 #include "../../include/paging.h"
 
 int boot_info_open (
@@ -88,6 +89,36 @@ int boot_has_option (
             return 1;
         while (*command && *command != ' ')
             command++;
+    }
+    return 0;
+}
+
+int boot_acpi_nvs_contains (
+    const boot_info_t *info, uint64_t address, size_t length
+)
+{
+    const mb_tag_t *tag = boot_find(info, MB_MEMORY_MAP);
+    if (!tag || tag->size < 16)
+    {
+        return 0;
+    }
+    const uint8_t *bytes = (const uint8_t *)tag;
+    uint32_t stride = le32(bytes + 8);
+    if (stride < 24 || le32(bytes + 12) || (tag->size - 16) % stride)
+    {
+        return 0;
+    }
+    for (size_t i = 16; i < tag->size; i += stride)
+    {
+        const uint8_t *entry = bytes + i;
+        uint64_t base = le64(entry);
+        uint64_t bytes_in_range = le64(entry + 8);
+        if (le32(entry + 16) == 4 && address >= base &&
+            address - base <= bytes_in_range &&
+            length <= bytes_in_range - (address - base))
+        {
+            return 1;
+        }
     }
     return 0;
 }

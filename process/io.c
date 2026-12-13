@@ -1,4 +1,6 @@
 #include "io.h"
+#include "../include/exec_path.h"
+#include "../include/file_api.h"
 #include "../include/status.h"
 #include "../include/string.h"
 #include "../include/terminal.h"
@@ -366,4 +368,78 @@ void user_io_close (
     {
         terminal_alternate(0);
     }
+}
+
+int64_t user_file_v1 (
+    const vm_space_t *space,
+    uint64_t operation,
+    uintptr_t address,
+    size_t size
+)
+{
+    if (operation == FILE_PATH_SNAPSHOT)
+    {
+        file_path_snapshot_t request;
+        int status = user_request(space,
+                                  address,
+                                  size,
+                                  &request,
+                                  sizeof(request),
+                                  FILE_API_VERSION,
+                                  0);
+        if (status < 0)
+        {
+            return status;
+        }
+        const char *value = exec_path_value();
+        size_t bytes = strlen(value) + 1;
+        if (bytes > request.capacity ||
+            !user_buffer(
+                space, request.address, bytes, VM_USER_WRITE
+            ))
+        {
+            return K_RANGE;
+        }
+        memcpy((void *)(uintptr_t)request.address,
+               value,
+               bytes);
+        return bytes - 1;
+    }
+    if (operation == FILE_READ_DIRECTORY)
+    {
+        file_directory_t request;
+        int status = user_request(space,
+                                  address,
+                                  size,
+                                  &request,
+                                  sizeof(request),
+                                  FILE_API_VERSION,
+                                  VM_USER_WRITE);
+        if (status < 0)
+        {
+            return status;
+        }
+        char path[FS_MAX_PATH];
+        status = user_copy_path(space, request.path, path);
+        if (status < 0)
+        {
+            return status;
+        }
+        fs_info_t info = {0};
+        status = sys_readdir(path, &request.cookie, &info);
+        if (status > 0)
+        {
+            request.size = info.size;
+            request.type = info.type;
+            request.readonly = info.readonly;
+            memcpy(request.name,
+                   info.name,
+                   sizeof(request.name));
+            memcpy((void *)address,
+                   &request,
+                   sizeof(request));
+        }
+        return status;
+    }
+    return K_INVALID;
 }

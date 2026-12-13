@@ -6,6 +6,7 @@
 #include "../../include/shell.h"
 #include "../../include/system.h"
 #include "../../include/terminal.h"
+#include "../../include/touchpad.h"
 #include "../../include/xhci.h"
 #include <cpuid.h>
 
@@ -638,6 +639,7 @@ int keyboard_poll_sources (
     {
         keyboard_poll();
     }
+    touchpad_poll();
     return polled_legacy || polled_usb;
 }
 

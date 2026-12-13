@@ -30,6 +30,7 @@ int process_interrupt (interrupt_frame_t *frame,
                        uint64_t fault_address);
 int process_selftest (void);
 int process_input_key (unsigned key);
+void process_release_routed_input (void);
 void process_input_event (const user_event_t *event);
 
 #endif

@@ -18,6 +18,7 @@
 #include "include/storage.h"
 #include "include/terminal.h"
 #include "include/timer.h"
+#include "include/touchpad.h"
 #include "include/version.h"
 #include "include/vfs.h"
 #include "include/xhci.h"
@@ -248,6 +249,7 @@ void kmain (
     }
 
     unsigned usb_hosts = xhci_init();
+    touchpad_init(&boot);
     keyboard_set_polling(poll_keyboard, usb_hosts);
     if (boot_has_option(&boot, "runtime"))
     {

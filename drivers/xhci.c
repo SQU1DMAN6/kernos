@@ -1,5 +1,6 @@
 #include "../include/xhci.h"
 #include "../include/clock.h"
+#include "../include/hid_pointer.h"
 #include "../include/paging.h"
 #include "../include/pci.h"
 #include "../include/pmm.h"
@@ -100,6 +101,7 @@ typedef struct
     uint32_t *output;
     ring_t control, input;
     usb_keyboard_t keyboard;
+    hid_pointer_t report_pointer;
     trb_t *pending;
     uint8_t *report;
     uint64_t scan_at;
@@ -136,8 +138,8 @@ typedef struct
 typedef struct
 {
     uint8_t interface, config, address, interval, pointer;
-    uint16_t packet;
-    uint8_t burst;
+    uint16_t packet, descriptor_length;
+    uint8_t burst, select_report_protocol;
     uint16_t payload;
 } hid_endpoint_t;
 
@@ -147,6 +149,7 @@ _Static_assert(sizeof(event_segment_t) == 16,
 
 static host_t hosts[MAX_HOSTS];
 static uint64_t reports;
+static xhci_pointer_stats_t pointer_stats;
 
 static uint32_t reg_read (
     const volatile uint8_t *base, unsigned offset
@@ -356,6 +359,10 @@ static void consume_events (
             continue;
 
         port->pending = 0;
+        if (port->pointer)
+        {
+            pointer_stats.transfers++;
+        }
         if (result != COMPLETION_SUCCESS &&
             result != COMPLETION_SHORT)
         {
@@ -373,14 +380,45 @@ static void consume_events (
         {
             unsigned length =
                 port->report_length - remaining;
-            if (port->pointer && length >= 3)
+            if (port->pointer)
             {
-                process_input_event(&(user_event_t){
-                    .type = INPUT_POINTER,
-                    .x = (int8_t)port->report[1],
-                    .y = (int8_t)port->report[2],
-                    .wheel = length > 3 ? (int8_t)port->report[3] : 0,
-                    .buttons = port->report[0] & 7});
+                user_event_t event;
+                int valid;
+                if (port->report_pointer.bits)
+                {
+                    valid = hid_pointer_report(
+                        &port->report_pointer,
+                        port->report,
+                        length,
+                        &event
+                    );
+                }
+                else
+                {
+                    valid = length >= 3;
+                    if (valid)
+                    {
+                        event = (user_event_t){
+                            .type = INPUT_POINTER,
+                            .x = (int8_t)port->report[1],
+                            .y = (int8_t)port->report[2],
+                            .wheel = length > 3
+                                         ? (
+                                               int8_t
+                                           )port->report[3]
+                                         : 0,
+                            .buttons = port->report[0] & 7};
+                    }
+                }
+                if (valid)
+                {
+                    pointer_stats.decoded++;
+                    pointer_stats.motion +=
+                        event.x || event.y;
+                    pointer_stats.buttons +=
+                        !!event.buttons;
+                    process_input_event(&event);
+                }
             }
             else if (!port->pointer && length >= 8)
             {
@@ -525,11 +563,12 @@ static uint16_t little16 (
     return bytes[0] | ((uint16_t)bytes[1] << 8);
 }
 
-static int find_boot_hid (
+static int find_hid (
     host_t *host,
     port_t *port,
     unsigned config_index,
-    hid_endpoint_t *keyboard
+    hid_endpoint_t *keyboard,
+    int prefer_pointer
 )
 {
     unsigned value = 0x200 | config_index;
@@ -543,9 +582,9 @@ static int find_boot_hid (
         host->buffer[1] != 2 || !host->buffer[5])
         return 0;
 
-    int boot_interface = 0;
-    uint8_t interface = 0;
-    int pointer = 0;
+    unsigned classification = 0, report_length = 0,
+             best = 0;
+    uint8_t interface = 0, boot = 0;
     for (unsigned offset = host->buffer[0];
          offset + 2 <= total;)
     {
@@ -555,26 +594,63 @@ static int find_boot_hid (
             return 0;
         if (desc[1] == 4)
         {
-            boot_interface = length >= 9 && !desc[3] &&
-                             desc[5] == 3 && desc[6] == 1 &&
-                             (desc[7] == 1 || desc[7] == 2);
-            if (boot_interface)
+            classification = 0;
+            report_length = 0;
+            if (length >= 9 && !desc[3] && desc[5] == 3)
             {
                 interface = desc[2];
-                pointer = desc[7] == 2;
+                boot = desc[6] == 1 ? desc[7] : 0;
+                classification =
+                    desc[6] == 1 && desc[7] == 2 ? 3
+                    : desc[6] == 1 && desc[7] == 1
+                        ? (prefer_pointer ? 1 : 3)
+                        : 2;
+            }
+            serial_write_string(
+                "[ USB ] Interface class/subclass/protocol "
+            );
+            if (length >= 9)
+            {
+                serial_write_hex32((desc[5] << 16) |
+                                   (desc[6] << 8) |
+                                   desc[7]);
+            }
+            serial_write_char('\n');
+        }
+        if (classification && desc[1] == 0x21 &&
+            length >= 6)
+        {
+            for (unsigned i = 6; i + 3 <= length; i += 3)
+            {
+                if (desc[i] == 0x22)
+                {
+                    report_length = little16(desc + i + 1);
+                }
             }
         }
-        if (boot_interface && desc[1] == 5 && length >= 7 &&
-            (desc[2] & 0x80) && (desc[2] & 0xF) &&
-            (desc[3] & 3) == 3)
+        if (classification > best && desc[1] == 5 &&
+            length >= 7 && (desc[2] & 0x80) &&
+            (desc[2] & 0xF) && (desc[3] & 3) == 3)
         {
             uint16_t packet = little16(desc + 4) & 0x7FF;
-            if (packet >= (pointer ? 3 : 8) &&
-                packet <= 1024 && desc[6])
+            int report_protocol =
+                prefer_pointer && boot == 2;
+            int use_descriptor =
+                report_protocol || classification == 2;
+            if (packet >= (boot == 1 ? 8 : 3) &&
+                packet <= 1024 && desc[6] &&
+                (!use_descriptor ||
+                 (report_length &&
+                  report_length <= PAGE_SIZE)))
             {
                 *keyboard = (hid_endpoint_t){
                     .interface = interface,
-                    .pointer = pointer,
+                    .pointer =
+                        boot == 2 || classification == 2,
+                    .descriptor_length =
+                        use_descriptor ? report_length : 0,
+                    .select_report_protocol =
+                        report_protocol,
                     .config = host->buffer[5],
                     .address = desc[2],
                     .interval = desc[6],
@@ -594,12 +670,12 @@ static int find_boot_hid (
                             little16(ss + 4);
                     }
                 }
-                return 1;
+                best = classification;
             }
         }
         offset += length;
     }
-    return 0;
+    return best != 0;
 }
 
 static void endpoint_context (
@@ -658,6 +734,7 @@ static void release_port (
     port->slot = port->endpoint = port->control_error = 0;
     port->keyboard = (usb_keyboard_t){0};
     port->pointer = 0;
+    port->report_pointer = (hid_pointer_t){0};
 }
 
 static void close_port (
@@ -677,6 +754,7 @@ static void close_port (
     }
     if (port->endpoint)
     {
+        pointer_stats.resets += port->pointer;
         log_host(host,
                  port->pointer ? "pointer disconnected"
                                : "keyboard disconnected");
@@ -801,11 +879,22 @@ static int open_port (
         host->buffer[1] != 1)
         return 0;
 
-    hid_endpoint_t keyboard;
+    uint16_t vendor = little16(host->buffer + 8);
+    uint16_t product = little16(host->buffer + 10);
+    serial_write_string("[ USB ] Enumerated port ");
+    serial_write_hex32(index + 1);
+    serial_write_string(" VID:PID ");
+    serial_write_hex32((uint32_t)vendor << 16 | product);
+    serial_write_char('\n');
+    const int receiver =
+        vendor == 0x046D && product == 0xC534;
+    hid_endpoint_t keyboard = {0};
     unsigned configurations = host->buffer[17];
     unsigned config = 0;
-    while (config < configurations &&
-           !find_boot_hid(host, port, config, &keyboard))
+    while (
+        config < configurations &&
+        !find_hid(host, port, config, &keyboard, receiver)
+    )
     {
         if (host->failed || port->control_error)
             return 0;
@@ -849,18 +938,74 @@ static int open_port (
                  dma_address(host->context),
                  0,
                  "Configure Endpoint failed") ||
-        !control(host, port, 0, 9, keyboard.config, 0, 0) ||
-        !control(
-            host, port, 0x21, 11, 0, keyboard.interface, 0
-        ))
+        !control(host, port, 0, 9, keyboard.config, 0, 0))
+    {
         return 0;
+    }
+    serial_write_string("[ USB ] Selected interface ");
+    serial_write_hex32(keyboard.interface);
+    serial_write_string(" report descriptor bytes ");
+    serial_write_hex32(keyboard.descriptor_length);
+    serial_write_char('\n');
+    if (keyboard.descriptor_length)
+    {
+        if (!control(host,
+                     port,
+                     0x81,
+                     6,
+                     0x2200,
+                     keyboard.interface,
+                     keyboard.descriptor_length) ||
+            !hid_pointer_descriptor(
+                &port->report_pointer,
+                host->buffer,
+                keyboard.descriptor_length
+            ) ||
+            (port->report_pointer.bits + 7U) / 8U +
+                    !!port->report_pointer.id >
+                keyboard.packet)
+        {
+            log_host(host,
+                     "relative HID report unsupported");
+            return 0;
+        }
+        if (keyboard.select_report_protocol &&
+            !control(host,
+                     port,
+                     0x21,
+                     11,
+                     1,
+                     keyboard.interface,
+                     0))
+        {
+            log_host(
+                host, "HID report protocol selection failed"
+            );
+            return 0;
+        }
+        serial_write_string("[ USB ] Pointer report ID ");
+        serial_write_hex32(port->report_pointer.id);
+        serial_write_char('\n');
+    }
+    else if (!control(host,
+                      port,
+                      0x21,
+                      11,
+                      0,
+                      keyboard.interface,
+                      0))
+    {
+        return 0;
+    }
 
     port->endpoint = endpoint;
     port->report_length = keyboard.packet;
     port->pointer = keyboard.pointer;
     log_host(host,
-             port->pointer ? "boot pointer ready"
-                           : "boot keyboard ready");
+             port->report_pointer.bits
+                 ? "report pointer ready"
+             : port->pointer ? "boot pointer ready"
+                             : "boot keyboard ready");
     queue_report(host, port);
     return 1;
 }
@@ -1176,6 +1321,9 @@ static void check_ports (
             close_port(host, port);
         if (connected != port->connected || disconnected)
         {
+            log_host(host,
+                     connected ? "root port connected"
+                               : "root port disconnected");
             port->connected = connected;
             port->attempted = 0;
             port->scan_at =
@@ -1259,4 +1407,11 @@ uint64_t xhci_keyboard_reports (
 )
 {
     return reports;
+}
+
+xhci_pointer_stats_t xhci_pointer_stats (
+    void
+)
+{
+    return pointer_stats;
 }

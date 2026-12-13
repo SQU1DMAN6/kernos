@@ -37,6 +37,9 @@ const mb_tag_t *boot_next (const boot_info_t *info,
                            const mb_tag_t *tag);
 const mb_tag_t *boot_find (const boot_info_t *info,
                            uint32_t type);
+int boot_acpi_nvs_contains (const boot_info_t *info,
+                            uint64_t address,
+                            size_t length);
 int boot_has_option (const boot_info_t *info,
                      const char *option);
 

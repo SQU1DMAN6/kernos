@@ -13,7 +13,11 @@ enum
     PROCESS_WAIT = 2,
     PROCESS_YIELD = 3,
     PROCESS_EVENT = 4,
-    PROCESS_FOCUS = 5
+    PROCESS_FOCUS = 5,
+    PROCESS_ROUTE_INPUT = 6,
+    PROCESS_FORWARD_EVENT = 7,
+    PROCESS_TERMINATE = 8,
+    PROCESS_IDLE = 9
 };
 
 typedef struct
