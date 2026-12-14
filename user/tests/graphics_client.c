@@ -1,8 +1,8 @@
 // This client uses the public request layouts and the
 // syscall stub. The QEMU test builds it without linking the
 // Kernos drawing library.
-#include "../../include/graphics_api.h"
-#include "../../include/status.h"
+#include "../../kernel/include/graphics_api.h"
+#include "../../kernel/include/status.h"
 #include "../lib/process.h"
 
 #define PRINT(s)                                           \

@@ -1,6 +1,6 @@
-#include "../../include/file_api.h"
-#include "../../include/status.h"
-#include "../../include/string.h"
+#include "../../kernel/include/file_api.h"
+#include "../../kernel/include/status.h"
+#include "../../kernel/include/string.h"
 #include "../kernos.h"
 #include "desktop.h"
 

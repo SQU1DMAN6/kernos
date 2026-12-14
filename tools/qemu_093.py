@@ -80,8 +80,8 @@ def check_scene(vm):
 def independent_client(scratch, output):
     package = scratch / "sdk"
     for relative in (
-        "include/user_abi.h", "include/graphics_api.h", "include/process_api.h",
-        "include/status.h", "user/kernos.h", "user/lib/process.h",
+        "kernel/include/user_abi.h", "kernel/include/graphics_api.h", "kernel/include/process_api.h",
+        "kernel/include/status.h", "user/kernos.h", "user/lib/process.h",
         "user/tests/graphics_client.c", "user/start.asm", "user/link.ld",
     ):
         path = package / relative

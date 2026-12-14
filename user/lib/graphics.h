@@ -1,7 +1,7 @@
 #ifndef KERNOS_USER_GRAPHICS_H
 #define KERNOS_USER_GRAPHICS_H
 
-#include "../../include/graphics_api.h"
+#include "../../kernel/include/graphics_api.h"
 
 #define GFX_DAMAGE_LIMIT 8
 

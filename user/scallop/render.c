@@ -1,5 +1,5 @@
-#include "../../include/kernos8x16.h"
-#include "../../include/status.h"
+#include "../../kernel/include/kernos8x16.h"
+#include "../../kernel/include/status.h"
 #include "desktop.h"
 
 #define BACKGROUND 0xFF183745

@@ -1,6 +1,6 @@
 #include "graphics.h"
-#include "../../include/status.h"
-#include "../../include/string.h"
+#include "../../kernel/include/status.h"
+#include "../../kernel/include/string.h"
 #include "../kernos.h"
 
 static uint32_t min (

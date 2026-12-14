@@ -1,7 +1,7 @@
 #ifndef SCALLOP_DESKTOP_H
 #define SCALLOP_DESKTOP_H
 
-#include "../../include/vfs.h"
+#include "../../kernel/include/vfs.h"
 #include "../lib/graphics.h"
 
 #define WINDOW_LIMIT 16

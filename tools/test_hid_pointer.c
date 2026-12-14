@@ -1,4 +1,4 @@
-#include "../include/hid_pointer.h"
+#include "../kernel/include/hid_pointer.h"
 #include <assert.h>
 #include <stdio.h>
 

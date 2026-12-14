@@ -1,7 +1,7 @@
 #ifndef KERNOS_USER_PROCESS_H
 #define KERNOS_USER_PROCESS_H
 
-#include "../../include/process_api.h"
+#include "../../kernel/include/process_api.h"
 #include "../kernos.h"
 
 static inline int64_t proc_spawn (

@@ -1,4 +1,4 @@
-#include "../include/elitebook_touchpad.h"
+#include "../kernel/include/elitebook_touchpad.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>

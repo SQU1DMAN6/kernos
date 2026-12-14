@@ -1,5 +1,5 @@
-#include "../../include/status.h"
-#include "../../include/string.h"
+#include "../../kernel/include/status.h"
+#include "../../kernel/include/string.h"
 #include "../lib/process.h"
 #include "desktop.h"
 

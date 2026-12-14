@@ -1,7 +1,7 @@
-#include "../include/elitebook_touchpad.h"
-#include "../include/i2c_designware.h"
-#include "../include/io.h"
-#include "../include/serial.h"
+#include "../kernel/include/elitebook_touchpad.h"
+#include "../kernel/include/i2c_designware.h"
+#include "../kernel/include/io.h"
+#include "../kernel/include/serial.h"
 
 // Exercise the real transport against a FIFO model. COM2
 // accepts test input from QEMU; COM1 remains the normal

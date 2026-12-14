@@ -1,7 +1,7 @@
-#include "../../include/status.h"
-#include "../../include/string.h"
-#include "../../include/surface_api.h"
-#include "../../include/user_services.h"
+#include "../../kernel/include/status.h"
+#include "../../kernel/include/string.h"
+#include "../../kernel/include/surface_api.h"
+#include "../../kernel/include/user_services.h"
 #include "../kernos.h"
 #include "../lib/graphics.h"
 

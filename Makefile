@@ -6,10 +6,10 @@ GRUB_DIR := $(BOOT_DIR)/grub
 GRUB_MKRESCUE := $(shell command -v grub-mkrescue 2>/dev/null || command -v grub2-mkrescue 2>/dev/null)
 CC = clang
 HOSTCC ?= cc
-CFLAGS = -Iinclude -m64 -ffreestanding -fno-pie -fno-stack-protector \
+CFLAGS = -Ikernel/include -m64 -ffreestanding -fno-pie -fno-stack-protector \
 	-mno-red-zone -mgeneral-regs-only -fno-asynchronous-unwind-tables -O2 -Wall -Wextra
 
-SOURCES := kernel.c $(wildcard arch/x86_64/*.c drivers/*.c fonts/*.c fs/*.c storage/*.c lib/*.c mm/*.c terminal/*.c process/*.c)
+SOURCES := kernel/kernel.c $(wildcard kernel/arch/x86_64/*.c kernel/drivers/*.c kernel/fonts/*.c kernel/fs/*.c kernel/storage/*.c kernel/lib/*.c kernel/mm/*.c kernel/terminal/*.c kernel/process/*.c)
 OBJECTS := $(SOURCES:%.c=$(BUILD)/%.o) $(BUILD)/entry.o
 
 .PHONY: all iso run run-storage run-nvme test-disk clean clangd-check
@@ -20,13 +20,13 @@ $(BUILD)/%.o: %.c
 	mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 
-$(BUILD)/entry.o: kernel.asm
+$(BUILD)/entry.o: kernel/kernel.asm
 	mkdir -p $(dir $@)
 	nasm -f elf64 $< -o $@
 
-$(BOOT_DIR)/$(KERNEL): $(OBJECTS) link.ld
+$(BOOT_DIR)/$(KERNEL): $(OBJECTS) kernel/link.ld
 	mkdir -p $(BOOT_DIR)
-	$(LD) -m elf_x86_64 -T link.ld $(OBJECTS) -o $@
+	$(LD) -m elf_x86_64 -T kernel/link.ld $(OBJECTS) -o $@
 
 $(GRUB_DIR)/grub.cfg: grub.cfg
 	mkdir -p $(GRUB_DIR)
@@ -41,7 +41,7 @@ compile_commands.json: Makefile $(SOURCES) $(USER_SOURCES)
 	@printf '%s\n' $(SOURCES) $(USER_SOURCES) | python3 -c 'import json, os, sys; print(json.dumps([{"directory": os.getcwd(), "file": f, "command": "$(CC) " + ("$(USER_CFLAGS)" if f.startswith("user/") else "$(CFLAGS)") + " -c " + f} for f in sys.stdin.read().splitlines()], indent=2))' > $@
 
 clangd-check: compile_commands.json
-	@set -e; for file in $(SOURCES) $(USER_SOURCES) $(wildcard fs/*.h include/*.h user/*.h process/*.h user/lib/*.h user/scallop/*.h); do \
+	@set -e; for file in $(SOURCES) $(USER_SOURCES) $(wildcard kernel/fs/*.h kernel/include/*.h user/*.h kernel/process/*.h user/lib/*.h user/scallop/*.h); do \
 		printf 'clangd %s\n' "$$file"; \
 		clangd --tweaks=none --check="$$file" --compile-commands-dir=. --log=error; \
 	done
@@ -76,8 +76,8 @@ $(BUILD)/test-high-framebuffer.o: tests/high_framebuffer.asm
 	mkdir -p $(dir $@)
 	nasm -f elf64 $< -o $@
 
-$(BUILD)/test-high-framebuffer: $(OBJECTS) $(BUILD)/test-high-framebuffer.o link.ld
-	$(LD) -m elf_x86_64 -T link.ld -e test_high_framebuffer $(OBJECTS) $(BUILD)/test-high-framebuffer.o -o $@
+$(BUILD)/test-high-framebuffer: $(OBJECTS) $(BUILD)/test-high-framebuffer.o kernel/link.ld
+	$(LD) -m elf_x86_64 -T kernel/link.ld -e test_high_framebuffer $(OBJECTS) $(BUILD)/test-high-framebuffer.o -o $@
 
 .PHONY: qemu-test
 qemu-test: iso $(BUILD)/test-high-framebuffer
@@ -87,8 +87,8 @@ $(BUILD)/test-block-fixture.o: tests/block_fixture.c
 	mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/test-storage: $(OBJECTS) $(BUILD)/test-block-fixture.o $(BUILD)/tests/system_fixture.o link.ld
-	$(LD) -m elf_x86_64 -T link.ld --wrap=ahci_init --wrap=storage_init \
+$(BUILD)/test-storage: $(OBJECTS) $(BUILD)/test-block-fixture.o $(BUILD)/tests/system_fixture.o kernel/link.ld
+	$(LD) -m elf_x86_64 -T kernel/link.ld --wrap=ahci_init --wrap=storage_init \
 		$(filter %.o,$^) -o $@
 
 .PHONY: qemu-storage-test
@@ -124,8 +124,8 @@ $(BUILD)/graphics-framebuffer-%.o: tools/graphics_framebuffer.asm
 	mkdir -p $(dir $@)
 	nasm -DDEPTH=$* -f elf64 $< -o $@
 
-$(BUILD)/test-graphics-framebuffer-%: $(OBJECTS) $(BUILD)/graphics-framebuffer-%.o link.ld
-	$(LD) -m elf_x86_64 -T link.ld -e test_graphics_framebuffer $(filter %.o,$^) -o $@
+$(BUILD)/test-graphics-framebuffer-%: $(OBJECTS) $(BUILD)/graphics-framebuffer-%.o kernel/link.ld
+	$(LD) -m elf_x86_64 -T kernel/link.ld -e test_graphics_framebuffer $(filter %.o,$^) -o $@
 
 .PHONY: qemu-graphics-test
 qemu-graphics-test: iso $(BUILD)/test-graphics-framebuffer-15 $(BUILD)/test-graphics-framebuffer-32
@@ -146,18 +146,18 @@ qemu-scallop-test: iso
 
 test-hid-pointer:
 	mkdir -p $(BUILD)
-	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -fsanitize=undefined tools/test_hid_pointer.c drivers/hid_pointer.c -o $(BUILD)/test-hid-pointer
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -fsanitize=undefined tools/test_hid_pointer.c kernel/drivers/hid_pointer.c -o $(BUILD)/test-hid-pointer
 	$(BUILD)/test-hid-pointer
 
 $(BUILD)/i2c-descriptor-fixture.o: tools/i2c_pointer_fixture.asm doc/archftrhardware/syna3132-report-descriptor.bin
 	mkdir -p $(dir $@)
 	nasm -f elf64 $< -o $@
 
-$(BUILD)/test-i2c-pointer: $(OBJECTS) $(BUILD)/tools/i2c_pointer_fixture.o $(BUILD)/i2c-descriptor-fixture.o link.ld
-	$(LD) -m elf_x86_64 -T link.ld --wrap=elitebook_touchpad_bind $(filter %.o,$^) -o $@
+$(BUILD)/test-i2c-pointer: $(OBJECTS) $(BUILD)/tools/i2c_pointer_fixture.o $(BUILD)/i2c-descriptor-fixture.o kernel/link.ld
+	$(LD) -m elf_x86_64 -T kernel/link.ld --wrap=elitebook_touchpad_bind $(filter %.o,$^) -o $@
 
 .PHONY: test-elitebook-gpio
 test-elitebook-gpio:
 	mkdir -p $(BUILD)
-	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -fsanitize=undefined tools/test_elitebook_gpio.c arch/x86_64/elitebook_gpio.c -o $(BUILD)/test-elitebook-gpio
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -fsanitize=undefined tools/test_elitebook_gpio.c kernel/arch/x86_64/elitebook_gpio.c -o $(BUILD)/test-elitebook-gpio
 	$(BUILD)/test-elitebook-gpio doc/archftrhardware/dsdt.dat
