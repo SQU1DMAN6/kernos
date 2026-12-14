@@ -18,7 +18,9 @@ typedef struct
     void (*close)(void *context);
     hid_pointer_t relative;
     uint16_t maximum_input, command_register, data_register;
-    int mouse_feature;
+    int mouse_feature, digitiser, contact;
+    uint16_t contact_x, contact_y;
+    uint8_t contact_id;
 } hid_i2c_pointer_t;
 
 typedef enum
@@ -38,6 +40,6 @@ hid_i2c_synaptics_start (hid_i2c_pointer_t *device,
 hid_i2c_result_t
 hid_i2c_pointer_read (hid_i2c_pointer_t *device,
                       user_event_t *event);
-int hid_i2c_mouse_mode (hid_i2c_pointer_t *device);
+int hid_i2c_input_mode (hid_i2c_pointer_t *device);
 
 #endif

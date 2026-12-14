@@ -1,6 +1,7 @@
 #include "../../include/keyboard.h"
 #include "../../include/clock.h"
 #include "../../include/io.h"
+#include "../../include/input.h"
 #include "../../include/keyboard_map.h"
 #include "../../include/process.h"
 #include "../../include/shell.h"
@@ -37,7 +38,8 @@ static uint64_t drops, handled_drops;
 static keyboard_stats_t stats;
 static int has_tsc;
 
-static unsigned shifts, controls, alts, supers;
+static input_source_t ps2_keys, ps2_mouse;
+static int key_queue_lost;
 static uint8_t held[256], mouse_packet[3];
 static unsigned mouse_used;
 static int ps2_pointer;
@@ -205,7 +207,7 @@ static void ps2_pointer_byte (
     {
         event.x = event.y = 0;
     }
-    process_input_event(&event);
+    input_pointer(&ps2_mouse, event);
 }
 
 static uint64_t read_cycles (
@@ -244,6 +246,7 @@ static void drain_controller (
             else
             {
                 mouse_used = 0;
+                input_pointer(&ps2_mouse, (user_event_t){.type = INPUT_POINTER});
             }
             continue;
         }
@@ -469,8 +472,7 @@ void keyboard_key_event (
     {
         stats.dropped++;
         key_tail = key_head;
-        process_input_event(&(user_event_t){
-            .type = INPUT_RESET});
+        key_queue_lost = 1;
     }
     key_events[key_head++ % QUEUE_CAPACITY] = (key_event_t){
         code, is_extended != 0, modifiers, flags};
@@ -501,32 +503,6 @@ static void handle_scan_byte (
     extended = 0;
     int pressed = !(code & 0x80);
     code &= 0x7F;
-    unsigned *modifier = 0;
-    unsigned mask = is_extended ? 2 : 1;
-    if (code == 0x1D)
-    {
-        modifier = &controls;
-    }
-    else if (code == 0x38)
-    {
-        modifier = &alts;
-    }
-    else if (is_extended && (code == 0x5B || code == 0x5C))
-    {
-        modifier = &supers;
-        mask = code == 0x5B ? 1 : 2;
-    }
-    else if (!is_extended && (code == 0x2A || code == 0x36))
-    {
-        modifier = &shifts;
-        mask = code == 0x2A ? 1 : 2;
-    }
-    if (modifier)
-    {
-        *modifier =
-            pressed ? *modifier | mask : *modifier & ~mask;
-    }
-
     unsigned index = code + (is_extended ? 128 : 0);
     unsigned flags = pressed ? INPUT_PRESS : 0;
     if (pressed && held[index])
@@ -538,11 +514,7 @@ static void handle_scan_byte (
         flags |= INPUT_REPEAT;
     }
     held[index] = pressed;
-    unsigned modifiers = (shifts ? INPUT_SHIFT : 0) |
-                         (controls ? INPUT_CTRL : 0) |
-                         (alts ? INPUT_ALT : 0) |
-                         (supers ? INPUT_SUPER : 0);
-    keyboard_key_event(code, is_extended, modifiers, flags);
+    input_key(&ps2_keys, index, flags);
 }
 
 void keyboard_process (
@@ -566,14 +538,13 @@ void keyboard_process (
                          write_index,
                          __ATOMIC_RELEASE);
         interrupts_restore(flags);
-        shifts = controls = alts = supers = pause_bytes = 0;
+        pause_bytes = 0;
         extended = 0;
         for (unsigned i = 0; i < sizeof(held); i++)
         {
             held[i] = 0;
         }
-        process_input_event(&(user_event_t){
-            .type = INPUT_RESET});
+        input_release(&ps2_keys);
     }
 
     for (unsigned i = 0; i < 64; i++)
@@ -598,6 +569,29 @@ void keyboard_process (
             stats.longest_cycles = elapsed;
         }
         handle_scan_byte(event.code);
+    }
+
+    if (key_queue_lost)
+    {
+        // The shared staging queue lost events. Replay only
+        // into the raw event stream, never into the CLI.
+        key_queue_lost = 0;
+        key_tail = key_head;
+        process_input_event(&(user_event_t){.type = INPUT_RESET});
+        unsigned modifiers = input_modifiers();
+        for (unsigned i = 0; i < 256; i++)
+        {
+            if (input_key_held(i))
+            {
+                process_input_event(&(user_event_t){
+                    .type = INPUT_KEY,
+                    .code = (i & 0x7F) | ((i & 0x80) << 1),
+                    .flags = INPUT_PRESS | INPUT_REPEAT,
+                    .modifiers = modifiers});
+            }
+        }
+        process_input_event(&(user_event_t){
+            .type = INPUT_POINTER, .buttons = input_buttons()});
     }
 
     while (key_head != key_tail)

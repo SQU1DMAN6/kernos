@@ -1,6 +1,9 @@
 #include "../include/xhci.h"
 #include "../include/clock.h"
+#include "../include/hid_keyboard.h"
 #include "../include/hid_pointer.h"
+#include "../include/logitech_dj.h"
+#include "../include/memory.h"
 #include "../include/paging.h"
 #include "../include/pci.h"
 #include "../include/pmm.h"
@@ -10,6 +13,7 @@
 #include "../include/usb_keyboard.h"
 
 #define MAX_HOSTS 4
+#define MAX_INPUTS 6
 #define MAX_PORTS 255
 #define REGISTER_WINDOW 0x20000
 #define RING_SIZE (PAGE_SIZE / sizeof(trb_t))
@@ -68,10 +72,13 @@ enum
     CMD_ADDRESS,
     CMD_CONFIGURE,
     CMD_EVALUATE,
+    CMD_RESET_ENDPOINT,
+    CMD_SET_DEQUEUE = 16,
     EVENT_TRANSFER = 32,
     EVENT_COMMAND,
     EVENT_PORT,
     COMPLETION_SUCCESS = 1,
+    COMPLETION_STALL = 6,
     COMPLETION_SHORT = 13
 };
 
@@ -98,16 +105,29 @@ typedef struct
 
 typedef struct
 {
-    uint32_t *output;
-    ring_t control, input;
+    ring_t ring;
     usb_keyboard_t keyboard;
-    hid_pointer_t report_pointer;
+    logitech_dj_t *dj;
+    hid_keyboard_t key_layout;
+    hid_pointer_t pointer_layout;
+    input_source_t pointer_source;
     trb_t *pending;
     uint8_t *report;
+    uint16_t bytes;
+    uint8_t endpoint, interface, pointer, active;
+    uint8_t logged_rejection, recover, retried;
+} input_endpoint_t;
+
+typedef struct
+{
+    uint32_t *output;
+    ring_t control;
+    input_endpoint_t *inputs;
+    unsigned input_count;
+    logitech_dj_t *receiver;
     uint64_t scan_at;
-    uint16_t report_length;
-    uint8_t slot, endpoint, protocol, slot_type, connected,
-        attempted, control_error, pointer;
+    uint8_t slot, protocol, slot_type, connected, attempted,
+        control_error;
 } port_t;
 
 typedef struct
@@ -115,6 +135,8 @@ typedef struct
     const pci_device_t *device;
     volatile uint8_t *op, *doorbell, *interrupter;
     void *mmio;
+    size_t mmio_size;
+    unsigned extended_end;
     uint64_t *dcbaa;
     uint64_t *scratch;
     unsigned scratch_pages, scratch_count, slots, ports,
@@ -125,7 +147,8 @@ typedef struct
     trb_t *events;
     event_segment_t *segments;
     unsigned event_index, event_cycle;
-    trb_t *waiting;
+    trb_t *waiting, *control_data;
+    unsigned control_remaining;
     trb_t completion;
     unsigned waiting_slot, waiting_endpoint;
     int completed, online, running, failed,
@@ -137,9 +160,9 @@ typedef struct
 
 typedef struct
 {
-    uint8_t interface, config, address, interval, pointer;
+    uint8_t interface, config, address, interval, boot;
     uint16_t packet, descriptor_length;
-    uint8_t burst, select_report_protocol;
+    uint8_t burst;
     uint16_t payload;
 } hid_endpoint_t;
 
@@ -291,16 +314,177 @@ static void doorbell (
 }
 
 static void queue_report (
-    host_t *host, port_t *port
+    host_t *host, port_t *port, input_endpoint_t *input
 )
 {
-    port->pending =
-        enqueue(&port->input,
-                dma_address(port->report),
-                port->report_length,
+    input->pending =
+        enqueue(&input->ring,
+                dma_address(input->report),
+                input->bytes,
                 TRB_TYPE(TRB_NORMAL) | TRB_IOC | TRB_ISP,
                 0);
-    doorbell(host, port->slot, port->endpoint);
+    doorbell(host, port->slot, input->endpoint);
+}
+
+static void clear_input (
+    input_endpoint_t *input
+)
+{
+    if (input->pointer)
+    {
+        input_release(&input->pointer_source);
+    }
+    else
+    {
+        usb_keyboard_reset(&input->keyboard);
+        if (input->dj)
+        {
+            logitech_dj_reset(input->dj);
+        }
+    }
+}
+
+static void report_completion (
+    host_t *host,
+    port_t *port,
+    input_endpoint_t *input,
+    unsigned result,
+    unsigned remaining,
+    uint64_t now
+)
+{
+    input->pending = 0;
+    pointer_stats.transfers += input->pointer;
+    if (result != COMPLETION_SUCCESS &&
+        result != COMPLETION_SHORT)
+    {
+        input->active = 0;
+        input->recover =
+            result == COMPLETION_STALL && !input->retried;
+        clear_input(input);
+        pointer_stats.resets += input->pointer;
+        serial_write_string(
+            "[ USB ] Transfer stopped "
+            "slot/interface/endpoint/code "
+        );
+        serial_write_hex32((port->slot << 24) |
+                           (input->interface << 16) |
+                           (input->endpoint << 8) | result);
+        serial_write_char('\n');
+        return;
+    }
+
+    unsigned length = remaining <= input->bytes
+                          ? input->bytes - remaining
+                          : 0;
+    const uint8_t *data = input->report;
+    int valid = 0;
+    if (input->dj)
+    {
+        int selected = input->dj->selected;
+        user_event_t pointer;
+        int decoded = logitech_dj_report(
+            input->dj, data, length, now, &pointer
+        );
+        valid = decoded != DJ_IGNORED;
+        if (decoded == DJ_POINTER)
+        {
+            pointer_stats.transfers++;
+            pointer_stats.decoded++;
+            pointer_stats.motion += pointer.x || pointer.y;
+            pointer_stats.buttons += !!pointer.buttons;
+        }
+        if (!selected && input->dj->selected)
+        {
+            for (unsigned i = 0; i < port->input_count; i++)
+            {
+                if (&port->inputs[i] != input)
+                {
+                    clear_input(&port->inputs[i]);
+                }
+            }
+            log_host(host, "Unifying paired input ready");
+        }
+    }
+    else if (port->receiver && port->receiver->selected)
+    {
+        queue_report(host, port, input);
+        return;
+    }
+    else if (input->pointer)
+    {
+        user_event_t event;
+        if (input->pointer_layout.bits)
+        {
+            valid = hid_pointer_report(
+                &input->pointer_layout, data, length, &event
+            );
+        }
+        else if (length >= 3)
+        {
+            valid = 1;
+            event = (user_event_t){
+                .type = INPUT_POINTER,
+                .x = (int8_t)data[1],
+                .y = (int8_t)data[2],
+                .wheel = length > 3 ? (int8_t)data[3] : 0,
+                .buttons = data[0] & 7};
+        }
+        if (valid)
+        {
+            pointer_stats.decoded++;
+            pointer_stats.motion += event.x || event.y;
+            pointer_stats.buttons += !!event.buttons;
+            input_pointer(&input->pointer_source, event);
+        }
+    }
+    else if (input->key_layout.count)
+    {
+        uint8_t keys[32];
+        int decoded = hid_keyboard_decode(
+            &input->key_layout, data, length, keys
+        );
+        if (decoded > 0)
+        {
+            usb_keyboard_usages(&input->keyboard,
+                                keys,
+                                now);
+            valid = 1;
+        }
+        else if (decoded < 0)
+        {
+            clear_input(input);
+        }
+    }
+    else if (length >= 8)
+    {
+        usb_keyboard_report(&input->keyboard, data, now);
+        valid = 1;
+    }
+
+    if (!input->pointer && valid &&
+        (!input->dj || (length && data[2] == 1)))
+    {
+        reports++;
+    }
+    if (!valid && !input->logged_rejection)
+    {
+        input->logged_rejection = 1;
+        serial_write_string(
+            "[ USB ] Rejected report slot/interface/length "
+        );
+        serial_write_hex32((port->slot << 24) |
+                           (input->interface << 16) |
+                           length);
+        if (input->pointer && input->pointer_layout.id &&
+            length)
+        {
+            serial_write_string(" pointer ID ");
+            serial_write_hex32(data[0]);
+        }
+        serial_write_char('\n');
+    }
+    queue_report(host, port, input);
 }
 
 static void consume_events (
@@ -332,6 +516,16 @@ static void consume_events (
         if (type == EVENT_PORT)
             host->ports_at = now;
         unsigned result = event.status >> 24;
+        if (host->control_data && type == EVENT_TRANSFER &&
+            slot == host->waiting_slot && endpoint == 1 &&
+            event.address ==
+                dma_address(host->control_data) &&
+            result == COMPLETION_SHORT)
+        {
+            host->control_remaining =
+                event.status & 0xFFFFFF;
+            continue;
+        }
         int matching =
             host->waiting &&
             event.address == dma_address(host->waiting);
@@ -353,82 +547,27 @@ static void consume_events (
             continue;
 
         port_t *port = host->slot_port[slot];
-        if (!port || !port->pending ||
-            endpoint != port->endpoint ||
-            event.address != dma_address(port->pending))
-            continue;
-
-        port->pending = 0;
-        if (port->pointer)
+        if (!port)
         {
-            pointer_stats.transfers++;
-        }
-        if (result != COMPLETION_SUCCESS &&
-            result != COMPLETION_SHORT)
-        {
-            port->keyboard.repeat = 0;
-            log_host(host,
-                     port->pointer
-                         ? "pointer transfer stopped"
-                         : "keyboard transfer stopped");
-            process_input_event(&(user_event_t){
-                .type = INPUT_RESET});
             continue;
         }
-        unsigned remaining = event.status & 0xFFFFFF;
-        if (remaining <= port->report_length)
+        for (unsigned i = 0; i < port->input_count; i++)
         {
-            unsigned length =
-                port->report_length - remaining;
-            if (port->pointer)
+            input_endpoint_t *input = &port->inputs[i];
+            if (input->pending &&
+                endpoint == input->endpoint &&
+                event.address ==
+                    dma_address(input->pending))
             {
-                user_event_t event;
-                int valid;
-                if (port->report_pointer.bits)
-                {
-                    valid = hid_pointer_report(
-                        &port->report_pointer,
-                        port->report,
-                        length,
-                        &event
-                    );
-                }
-                else
-                {
-                    valid = length >= 3;
-                    if (valid)
-                    {
-                        event = (user_event_t){
-                            .type = INPUT_POINTER,
-                            .x = (int8_t)port->report[1],
-                            .y = (int8_t)port->report[2],
-                            .wheel = length > 3
-                                         ? (
-                                               int8_t
-                                           )port->report[3]
-                                         : 0,
-                            .buttons = port->report[0] & 7};
-                    }
-                }
-                if (valid)
-                {
-                    pointer_stats.decoded++;
-                    pointer_stats.motion +=
-                        event.x || event.y;
-                    pointer_stats.buttons +=
-                        !!event.buttons;
-                    process_input_event(&event);
-                }
-            }
-            else if (!port->pointer && length >= 8)
-            {
-                reports++;
-                usb_keyboard_report(&port->keyboard,
-                                    port->report,
-                                    now);
+                report_completion(host,
+                                  port,
+                                  input,
+                                  result,
+                                  event.status & 0xFFFFFF,
+                                  now);
+                break;
             }
         }
-        queue_report(host, port);
     }
 
     if (count)
@@ -523,8 +662,10 @@ static int control (
         request_type | ((uint64_t)request << 8) |
         ((uint64_t)value << 16) | ((uint64_t)index << 32) |
         ((uint64_t)length << 48);
-    unsigned transfer_type =
-        length ? 3 : 0; // IN data or no data.
+    unsigned in = request_type & 0x80;
+    unsigned transfer_type = length ? (in ? 3 : 2) : 0;
+    host->control_remaining = 0;
+    host->control_data = 0;
     enqueue(&port->control,
             setup,
             8,
@@ -533,27 +674,122 @@ static int control (
             1);
     if (length)
     {
-        memset(host->buffer, 0, length);
-        enqueue(&port->control,
-                dma_address(host->buffer),
-                length,
-                TRB_TYPE(TRB_DATA) | TRB_DIR_IN,
-                1);
+        if (in)
+        {
+            memset(host->buffer, 0, length);
+        }
+        host->control_data =
+            enqueue(&port->control,
+                    dma_address(host->buffer),
+                    length,
+                    TRB_TYPE(TRB_DATA) |
+                        (in ? TRB_DIR_IN | TRB_ISP : 0),
+                    1);
     }
-    trb_t *status = enqueue(&port->control,
-                            0,
-                            0,
-                            TRB_TYPE(TRB_STATUS) | TRB_IOC |
-                                (length ? 0 : TRB_DIR_IN),
-                            0);
+    trb_t *status =
+        enqueue(&port->control,
+                0,
+                0,
+                TRB_TYPE(TRB_STATUS) | TRB_IOC |
+                    (length && in ? 0 : TRB_DIR_IN),
+                0);
     unsigned result =
         complete(host,
                  status,
                  port->slot,
                  1,
                  "control transfer timed out");
-    port->control_error = result != COMPLETION_SUCCESS;
+    host->control_data = 0;
+    port->control_error =
+        result != COMPLETION_SUCCESS ||
+        (in && host->control_remaining != 0);
+    if (result == COMPLETION_STALL &&
+        command(host,
+                CMD_RESET_ENDPOINT,
+                port->slot,
+                0,
+                1,
+                "Reset EP0 failed"))
+    {
+        uint64_t dequeue =
+            dma_address(
+                &port->control.entries[port->control.next]
+            ) |
+            port->control.cycle;
+        if (command(host,
+                    CMD_SET_DEQUEUE,
+                    port->slot,
+                    dequeue,
+                    1,
+                    "Set EP0 dequeue failed"))
+        {
+            port->control_error = 0;
+        }
+        return 0;
+    }
     return !port->control_error;
+}
+
+static void recover_endpoint (
+    host_t *host, port_t *port, input_endpoint_t *input
+)
+{
+    input->recover = 0;
+    input->retried = 1;
+    unsigned endpoint = input->endpoint;
+    unsigned address = 0x80 | (endpoint >> 1);
+    uint64_t dequeue =
+        dma_address(
+            &input->ring.entries[input->ring.next]
+        ) |
+        input->ring.cycle;
+    if (command(host,
+                CMD_RESET_ENDPOINT,
+                port->slot,
+                0,
+                endpoint,
+                "Reset interrupt endpoint failed") &&
+        control(host, port, 0x02, 1, 0, address, 0) &&
+        command(host,
+                CMD_SET_DEQUEUE,
+                port->slot,
+                dequeue,
+                endpoint,
+                "Restore interrupt dequeue failed"))
+    {
+        input->active = 1;
+        log_host(host, "interrupt endpoint recovered");
+        queue_report(host, port, input);
+    }
+}
+
+static int dj_setup (
+    host_t *host, port_t *port, unsigned interface
+)
+{
+    memset(host->buffer, 0, 15);
+    host->buffer[0] = 0x20;
+    host->buffer[1] = 0xFF;
+    host->buffer[2] = 0x80;
+    host->buffer[3] = 0x3F;
+    if (!control(
+            host, port, 0x21, 9, 0x0220, interface, 15
+        ))
+    {
+        return 0;
+    }
+    uint64_t start = clock_ms();
+    while (clock_ms() - start < 50)
+    {
+        __asm__ volatile("pause");
+    }
+    memset(host->buffer, 0, 15);
+    host->buffer[0] = 0x20;
+    host->buffer[1] = 0xFF;
+    host->buffer[2] = 0x81;
+    return control(
+        host, port, 0x21, 9, 0x0220, interface, 15
+    );
 }
 
 static uint16_t little16 (
@@ -563,62 +799,51 @@ static uint16_t little16 (
     return bytes[0] | ((uint16_t)bytes[1] << 8);
 }
 
-static int find_hid (
+static unsigned find_hid (
     host_t *host,
     port_t *port,
     unsigned config_index,
-    hid_endpoint_t *keyboard,
-    int prefer_pointer
+    hid_endpoint_t choices[MAX_INPUTS]
 )
 {
     unsigned value = 0x200 | config_index;
     if (!control(host, port, 0x80, 6, value, 0, 9) ||
         host->buffer[1] != 2)
+    {
         return 0;
+    }
     unsigned total = little16(host->buffer + 2);
     if (total < 9 || total > PAGE_SIZE ||
         !control(host, port, 0x80, 6, value, 0, total) ||
         host->buffer[0] < 9 || host->buffer[0] > total ||
         host->buffer[1] != 2 || !host->buffer[5])
+    {
         return 0;
-
-    unsigned classification = 0, report_length = 0,
-             best = 0;
+    }
+    unsigned count = 0, seen = 0, report_length = 0;
     uint8_t interface = 0, boot = 0;
-    for (unsigned offset = host->buffer[0];
-         offset + 2 <= total;)
+    int hid = 0;
+    for (unsigned offset = host->buffer[0]; offset < total;)
     {
         const uint8_t *desc = host->buffer + offset;
         unsigned length = desc[0];
         if (length < 2 || length > total - offset)
+        {
             return 0;
+        }
         if (desc[1] == 4)
         {
-            classification = 0;
             report_length = 0;
-            if (length >= 9 && !desc[3] && desc[5] == 3)
+            hid = length >= 9 && !desc[3] && desc[5] == 3;
+            if (hid)
             {
                 interface = desc[2];
-                boot = desc[6] == 1 ? desc[7] : 0;
-                classification =
-                    desc[6] == 1 && desc[7] == 2 ? 3
-                    : desc[6] == 1 && desc[7] == 1
-                        ? (prefer_pointer ? 1 : 3)
-                        : 2;
+                boot = desc[6] == 1 && desc[7] <= 2
+                           ? desc[7]
+                           : 0;
             }
-            serial_write_string(
-                "[ USB ] Interface class/subclass/protocol "
-            );
-            if (length >= 9)
-            {
-                serial_write_hex32((desc[5] << 16) |
-                                   (desc[6] << 8) |
-                                   desc[7]);
-            }
-            serial_write_char('\n');
         }
-        if (classification && desc[1] == 0x21 &&
-            length >= 6)
+        if (hid && desc[1] == 0x21 && length >= 6)
         {
             for (unsigned i = 6; i + 3 <= length; i += 3)
             {
@@ -628,35 +853,31 @@ static int find_hid (
                 }
             }
         }
-        if (classification > best && desc[1] == 5 &&
+        if (hid && count < MAX_INPUTS && desc[1] == 5 &&
             length >= 7 && (desc[2] & 0x80) &&
-            (desc[2] & 0xF) && (desc[3] & 3) == 3)
+            (desc[2] & 15) && (desc[3] & 3) == 3)
         {
-            uint16_t packet = little16(desc + 4) & 0x7FF;
-            int report_protocol =
-                prefer_pointer && boot == 2;
-            int use_descriptor =
-                report_protocol || classification == 2;
-            if (packet >= (boot == 1 ? 8 : 3) &&
+            unsigned endpoint = desc[2] & 15;
+            unsigned packet = little16(desc + 4) & 0x7FF;
+            if (!(seen & (1U << endpoint)) &&
+                packet >= (boot == 1 ? 8U : 1U) &&
                 packet <= 1024 && desc[6] &&
-                (!use_descriptor ||
-                 (report_length &&
-                  report_length <= PAGE_SIZE)))
+                (boot || report_length))
             {
-                *keyboard = (hid_endpoint_t){
+                hid_endpoint_t *choice = &choices[count++];
+                seen |= 1U << endpoint;
+                *choice = (hid_endpoint_t){
                     .interface = interface,
-                    .pointer =
-                        boot == 2 || classification == 2,
+                    .boot = boot,
                     .descriptor_length =
-                        use_descriptor ? report_length : 0,
-                    .select_report_protocol =
-                        report_protocol,
+                        report_length <= PAGE_SIZE
+                            ? report_length
+                            : 0,
                     .config = host->buffer[5],
                     .address = desc[2],
                     .interval = desc[6],
                     .packet = packet,
-                    .payload = packet,
-                };
+                    .payload = packet};
                 unsigned companion = offset + length;
                 if (port->protocol >= 3 &&
                     companion + 6 <= total)
@@ -665,17 +886,15 @@ static int find_hid (
                         host->buffer + companion;
                     if (ss[0] >= 6 && ss[1] == 0x30)
                     {
-                        keyboard->burst = ss[2];
-                        keyboard->payload =
-                            little16(ss + 4);
+                        choice->burst = ss[2];
+                        choice->payload = little16(ss + 4);
                     }
                 }
-                best = classification;
             }
         }
         offset += length;
     }
-    return best != 0;
+    return count;
 }
 
 static void endpoint_context (
@@ -724,24 +943,47 @@ static void release_port (
     }
     dma_free(port->output, 1);
     dma_free(port->control.entries, 1);
-    dma_free(port->input.entries, 1);
-    dma_free(port->report, 1);
+    for (unsigned i = 0; i < port->input_count; i++)
+    {
+        input_endpoint_t *input = &port->inputs[i];
+        clear_input(input);
+        dma_free(input->ring.entries, 1);
+        dma_free(input->report, 1);
+    }
+    if (port->inputs)
+    {
+        kfree(port->inputs);
+    }
+    if (port->receiver)
+    {
+        kfree(port->receiver);
+        port->receiver = 0;
+    }
+    port->inputs = 0;
+    port->input_count = 0;
     port->output = 0;
     port->control = (ring_t){0};
-    port->input = (ring_t){0};
-    port->report = 0;
-    port->pending = 0;
-    port->slot = port->endpoint = port->control_error = 0;
-    port->keyboard = (usb_keyboard_t){0};
-    port->pointer = 0;
-    port->report_pointer = (hid_pointer_t){0};
+    port->slot = port->control_error = 0;
 }
 
 static void close_port (
     host_t *host, port_t *port
 )
 {
-    port->pending = 0;
+    for (unsigned i = 0; i < port->input_count; i++)
+    {
+        input_endpoint_t *input = &port->inputs[i];
+        input->pending = 0;
+        if (input->active)
+        {
+            pointer_stats.resets += input->pointer;
+            log_host(host,
+                     input->pointer
+                         ? "pointer disconnected"
+                         : "keyboard disconnected");
+        }
+        clear_input(input);
+    }
     if (port->slot && !command(host,
                                CMD_DISABLE_SLOT,
                                port->slot,
@@ -751,15 +993,6 @@ static void close_port (
     {
         host->failed = 1;
         return;
-    }
-    if (port->endpoint)
-    {
-        pointer_stats.resets += port->pointer;
-        log_host(host,
-                 port->pointer ? "pointer disconnected"
-                               : "keyboard disconnected");
-        process_input_event(&(user_event_t){
-            .type = INPUT_RESET});
     }
     release_port(host, port);
 }
@@ -886,127 +1119,227 @@ static int open_port (
     serial_write_string(" VID:PID ");
     serial_write_hex32((uint32_t)vendor << 16 | product);
     serial_write_char('\n');
-    const int receiver =
-        vendor == 0x046D && product == 0xC534;
-    hid_endpoint_t keyboard = {0};
+    const int report_mouse =
+        vendor == 0x046D &&
+        (product == 0xC534 || product == 0xC52B ||
+         product == 0xC548);
+    hid_endpoint_t choices[MAX_INPUTS];
     unsigned configurations = host->buffer[17];
-    unsigned config = 0;
-    while (
-        config < configurations &&
-        !find_hid(host, port, config, &keyboard, receiver)
-    )
+    unsigned count = 0;
+    for (unsigned config = 0;
+         config < configurations && !count;
+         config++)
     {
+        count = find_hid(host, port, config, choices);
         if (host->failed || port->control_error)
+        {
             return 0;
-        config++;
+        }
     }
-    if (config == configurations)
+    if (!count ||
+        !control(host, port, 0, 9, choices[0].config, 0, 0))
+    {
         return 0;
+    }
 
-    if (!ring_init(&port->input))
+    port->inputs = kmalloc(count * sizeof(*port->inputs));
+    if (!port->inputs)
+    {
         return 0;
-    port->report = dma_alloc(1);
-    if (!port->report)
-        return 0;
+    }
+    memset(port->inputs, 0, count * sizeof(*port->inputs));
+    for (unsigned i = 0; i < count; i++)
+    {
+        const hid_endpoint_t *choice = &choices[i];
+        input_endpoint_t *input =
+            &port->inputs[port->input_count];
+        int descriptor =
+            !choice->boot ||
+            (report_mouse && choice->boot == 2);
+        int pointer = choice->boot == 2;
+        if (descriptor)
+        {
+            if (!choice->descriptor_length ||
+                !control(host,
+                         port,
+                         0x81,
+                         6,
+                         0x2200,
+                         choice->interface,
+                         choice->descriptor_length))
+            {
+                if (port->control_error)
+                {
+                    return 0;
+                }
+                continue;
+            }
+            if (vendor == 0x046D && product == 0xC52B &&
+                !choice->boot && !port->receiver &&
+                choice->packet >= 15 &&
+                logitech_dj_descriptor(
+                    host->buffer, choice->descriptor_length
+                ))
+            {
+                port->receiver =
+                    kmalloc(sizeof(*port->receiver));
+                if (port->receiver)
+                {
+                    if (dj_setup(host,
+                                 port,
+                                 choice->interface))
+                    {
+                        *port->receiver =
+                            (logitech_dj_t){0};
+                        input->dj = port->receiver;
+                    }
+                    else
+                    {
+                        kfree(port->receiver);
+                        port->receiver = 0;
+                        if (port->control_error ||
+                            host->failed)
+                        {
+                            return 0;
+                        }
+                        continue;
+                    }
+                }
+            }
+            pointer =
+                !input->dj &&
+                hid_pointer_descriptor(
+                    &input->pointer_layout,
+                    host->buffer,
+                    choice->descriptor_length
+                ) &&
+                (input->pointer_layout.bits + 7U) / 8U +
+                        !!input->pointer_layout.id <=
+                    choice->packet;
+            if (!pointer && !input->dj &&
+                (choice->boot ||
+                 !hid_keyboard_descriptor(
+                     &input->key_layout,
+                     host->buffer,
+                     choice->descriptor_length,
+                     choice->packet
+                 )))
+            {
+                *input = (input_endpoint_t){0};
+                continue;
+            }
+        }
+        if (choice->boot && !control(host,
+                                     port,
+                                     0x21,
+                                     11,
+                                     descriptor,
+                                     choice->interface,
+                                     0))
+        {
+            if (port->control_error || host->failed)
+            {
+                return 0;
+            }
+            if (!descriptor)
+            {
+                *input = (input_endpoint_t){0};
+                continue;
+            }
+        }
+        port->input_count++;
+        input->interface = choice->interface;
+        input->pointer = pointer;
+        input->endpoint = ((choice->address & 15) << 1) | 1;
+        input->bytes = choice->packet;
+        if (!ring_init(&input->ring) ||
+            !(input->report = dma_alloc(1)))
+        {
+            return 0;
+        }
+    }
 
-    unsigned endpoint = ((keyboard.address & 0xF) << 1) | 1;
+    if (!port->input_count)
+    {
+        return 0;
+    }
     memset(host->context, 0, PAGE_SIZE);
-    host->context[1] = 1U | (1U << endpoint);
+    host->context[1] = 1;
+    unsigned highest = 1;
+    for (unsigned i = 0; i < port->input_count; i++)
+    {
+        input_endpoint_t *input = &port->inputs[i];
+        const hid_endpoint_t *choice = choices;
+        while (((choice->address & 15) << 1 | 1) !=
+               input->endpoint)
+        {
+            choice++;
+        }
+        unsigned endpoint = input->endpoint;
+        host->context[1] |= 1U << endpoint;
+        if (endpoint > highest)
+        {
+            highest = endpoint;
+        }
+        endpoint_context(host->context +
+                             (endpoint + 1) * host->stride,
+                         &input->ring,
+                         7,
+                         choice->packet,
+                         endpoint_interval(speed,
+                                           choice->interval,
+                                           port->protocol),
+                         choice->burst,
+                         choice->payload);
+    }
     if (host->configuration_info)
-        host->context[7] =
-            keyboard.config |
-            ((unsigned)keyboard.interface << 8);
+    {
+        host->context[7] = choices[0].config;
+    }
     memcpy(slot_ctx,
            port->output,
            host->stride * sizeof(uint32_t));
     slot_ctx[0] =
-        (slot_ctx[0] & 0x07FFFFFF) | (endpoint << 27);
+        (slot_ctx[0] & 0x07FFFFFF) | (highest << 27);
     slot_ctx[3] = 0;
-    endpoint_context(host->context +
-                         (endpoint + 1) * host->stride,
-                     &port->input,
-                     7,
-                     keyboard.packet,
-                     endpoint_interval(speed,
-                                       keyboard.interval,
-                                       port->protocol),
-                     keyboard.burst,
-                     keyboard.payload);
     if (!command(host,
                  CMD_CONFIGURE,
                  slot,
                  dma_address(host->context),
                  0,
-                 "Configure Endpoint failed") ||
-        !control(host, port, 0, 9, keyboard.config, 0, 0))
+                 "Configure Endpoints failed"))
     {
         return 0;
     }
-    serial_write_string("[ USB ] Selected interface ");
-    serial_write_hex32(keyboard.interface);
-    serial_write_string(" report descriptor bytes ");
-    serial_write_hex32(keyboard.descriptor_length);
-    serial_write_char('\n');
-    if (keyboard.descriptor_length)
+    for (unsigned i = 0; i < port->input_count; i++)
     {
-        if (!control(host,
-                     port,
-                     0x81,
-                     6,
-                     0x2200,
-                     keyboard.interface,
-                     keyboard.descriptor_length) ||
-            !hid_pointer_descriptor(
-                &port->report_pointer,
-                host->buffer,
-                keyboard.descriptor_length
-            ) ||
-            (port->report_pointer.bits + 7U) / 8U +
-                    !!port->report_pointer.id >
-                keyboard.packet)
-        {
-            log_host(host,
-                     "relative HID report unsupported");
-            return 0;
-        }
-        if (keyboard.select_report_protocol &&
-            !control(host,
-                     port,
-                     0x21,
-                     11,
-                     1,
-                     keyboard.interface,
-                     0))
-        {
-            log_host(
-                host, "HID report protocol selection failed"
-            );
-            return 0;
-        }
-        serial_write_string("[ USB ] Pointer report ID ");
-        serial_write_hex32(port->report_pointer.id);
+        input_endpoint_t *input = &port->inputs[i];
+        input->active = 1;
+        serial_write_string("[ USB ] Selected interface ");
+        serial_write_hex32(input->interface);
+        serial_write_string(" endpoint ");
+        serial_write_hex32(input->endpoint);
         serial_write_char('\n');
+        if (input->pointer_layout.bits)
+        {
+            serial_write_string(
+                "[ USB ] Pointer report ID "
+            );
+            serial_write_hex32(input->pointer_layout.id);
+            serial_write_char('\n');
+        }
+        log_host(host,
+                 input->pointer
+                     ? (input->pointer_layout.bits
+                            ? "report pointer ready"
+                            : "boot pointer ready")
+                     : (input->key_layout.count
+                            ? "report keyboard ready"
+                        : input->dj
+                            ? "Unifying endpoint ready"
+                            : "boot keyboard ready"));
+        queue_report(host, port, input);
     }
-    else if (!control(host,
-                      port,
-                      0x21,
-                      11,
-                      0,
-                      keyboard.interface,
-                      0))
-    {
-        return 0;
-    }
-
-    port->endpoint = endpoint;
-    port->report_length = keyboard.packet;
-    port->pointer = keyboard.pointer;
-    log_host(host,
-             port->report_pointer.bits
-                 ? "report pointer ready"
-             : port->pointer ? "boot pointer ready"
-                             : "boot keyboard ready");
-    queue_report(host, port);
     return 1;
 }
 
@@ -1019,6 +1352,7 @@ static int take_ownership (
     {
         if (offset > REGISTER_WINDOW - 16)
             return 0;
+        host->extended_end = offset + 16;
         uint32_t capability = reg_read(mmio, offset);
         unsigned type = capability & 0xFF;
         if (type == 1)
@@ -1073,20 +1407,24 @@ static int start_host (
 )
 {
     const pci_device_t *device = host->device;
-    uint32_t bar = pci_read_config32(device, 0x10);
-    unsigned bar_type = (bar >> 1) & 3;
-    if ((bar & 1) || (bar_type != 0 && bar_type != 2))
-        return 0;
-    uint64_t physical = bar & ~0xFULL;
-    if (bar_type == 2)
-        physical |=
-            (uint64_t)pci_read_config32(device, 0x14) << 32;
-    if (!physical ||
-        !(host->mmio = vm_map_physical(physical,
+    pci_memory_bar_t bar;
+    if (!pci_memory_bar(device, 0x10, &bar) || !bar.base ||
+        !(host->mmio = vm_map_physical(bar.base,
                                        REGISTER_WINDOW,
                                        VM_DEVICE)))
+    {
         return 0;
-
+    }
+    uint64_t physical = bar.base;
+    host->mmio_size = REGISTER_WINDOW;
+    serial_write_string("[ USB ] xHCI PCI ");
+    serial_write_hex32(((uint32_t)device->segment << 16) |
+                       (device->bus << 8) |
+                       (device->slot << 3) |
+                       device->function);
+    serial_write_string(" BAR ");
+    serial_write_hex64(physical);
+    serial_write_char('\n');
     uint16_t saved_command = pci_read_config32(device, 4);
     pci_update_command(device, PCI_COMMAND_MEMORY, 0);
     volatile uint8_t *mmio = host->mmio;
@@ -1125,6 +1463,38 @@ static int start_host (
             host->op, USBSTS, HC_HALTED, HC_HALTED, 250
         ))
         return 0;
+    // Measure the assigned BAR after firmware handover
+    // and halting the controller, before enabling DMA.
+    if (!pci_probe_bar(device, 0x10, &bar) ||
+        bar.size < (size_t)operational +
+                       port_reg(host->ports - 1) + 4 ||
+        bar.size < doorbells + 4 * (host->slots + 1) ||
+        bar.size < runtime + 0x40 ||
+        bar.size < host->extended_end ||
+        bar.base != physical)
+    {
+        log_host(host,
+                 "BAR size or register offsets invalid");
+        return 0;
+    }
+    size_t size = bar.size < REGISTER_WINDOW
+                      ? bar.size
+                      : REGISTER_WINDOW;
+    vm_unmap(host->mmio, host->mmio_size);
+    host->op = 0;
+    host->mmio = vm_map_physical(physical, size, VM_DEVICE);
+    if (!host->mmio)
+    {
+        return 0;
+    }
+    host->mmio_size = size;
+    mmio = host->mmio;
+    host->op = mmio + operational;
+    host->doorbell = mmio + doorbells;
+    host->interrupter = mmio + runtime + 0x20;
+    serial_write_string("[ USB ] Validated xHCI BAR size ");
+    serial_write_hex64(bar.size);
+    serial_write_char('\n');
     reg_write(host->op, USBCMD, HC_RESET);
     // Some Intel controllers require settling time after
     // HCRST.
@@ -1230,6 +1600,14 @@ static void stop_host (
 )
 {
     host->online = 0;
+    for (unsigned i = 0; i < host->ports; i++)
+    {
+        port_t *port = &host->port[i];
+        for (unsigned j = 0; j < port->input_count; j++)
+        {
+            clear_input(&port->inputs[j]);
+        }
+    }
     if (host->op)
     {
         reg_write(host->op, USBCMD, 0);
@@ -1260,7 +1638,7 @@ static void stop_host (
     dma_free(host->segments, 1);
     dma_free(host->commands.entries, 1);
     if (host->mmio)
-        vm_unmap(host->mmio, REGISTER_WINDOW);
+        vm_unmap(host->mmio, host->mmio_size);
 }
 
 unsigned xhci_init (
@@ -1366,12 +1744,33 @@ unsigned xhci_poll (
                 consume_events(host, now);
                 if (now >= host->ports_at)
                     check_ports(host, now);
-                for (unsigned port = 0;
-                     port < host->ports && !host->failed;
-                     port++)
-                    usb_keyboard_repeat(
-                        &host->port[port].keyboard, now
-                    );
+                for (unsigned i = 0;
+                     i < host->ports && !host->failed;
+                     i++)
+                {
+                    port_t *port = &host->port[i];
+                    for (unsigned j = 0;
+                         j < port->input_count;
+                         j++)
+                    {
+                        input_endpoint_t *input =
+                            &port->inputs[j];
+                        usb_keyboard_repeat(
+                            &input->keyboard, now
+                        );
+                        if (input->recover && !host->failed)
+                        {
+                            recover_endpoint(host,
+                                             port,
+                                             input);
+                        }
+                        if (input->dj)
+                        {
+                            logitech_dj_repeat(input->dj,
+                                               now);
+                        }
+                    }
+                }
             }
             if (host->failed)
             {
@@ -1394,10 +1793,30 @@ unsigned xhci_keyboard_count (
     {
         if (!hosts[i].online)
             continue;
-        for (unsigned port = 0; port < hosts[i].ports;
-             port++)
-            count += hosts[i].port[port].pending != 0 &&
-                     !hosts[i].port[port].pointer;
+        for (unsigned j = 0; j < hosts[i].ports; j++)
+        {
+            const port_t *port = &hosts[i].port[j];
+            for (unsigned k = 0; k < port->input_count; k++)
+            {
+                const input_endpoint_t *input =
+                    &port->inputs[k];
+                count += input->active && !input->pointer &&
+                         !input->dj &&
+                         (!port->receiver ||
+                          !port->receiver->selected);
+                if (input->active && input->dj &&
+                    input->dj->selected)
+                {
+                    for (unsigned d = 0; d < 6; d++)
+                    {
+                        count += !!(
+                            input->dj->devices[d].reports &
+                            2
+                        );
+                    }
+                }
+            }
+        }
     }
     return count;
 }

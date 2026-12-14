@@ -1,15 +1,16 @@
 #include "../include/touchpad.h"
 #include "../include/clock.h"
 #include "../include/elitebook_touchpad.h"
-#include "../include/process.h"
+#include "../include/input.h"
 #include "../include/serial.h"
 
 static hid_i2c_pointer_t device;
+static input_source_t source;
 static touchpad_stats_t stats = {.status = "not detected"};
 static uint64_t poll_at;
 static unsigned errors;
 static int enabled;
-static const char ready[] =
+static const char *ready =
     "SYNA3132 relative pointer ready";
 
 static void report_status (
@@ -47,6 +48,12 @@ void touchpad_init (
         elitebook_touchpad_bind(boot, &device);
     if (!error && device.transfer)
     {
+        device.digitiser =
+            boot_has_option(boot, "touchpad-digitiser");
+        if (device.digitiser)
+        {
+            ready = "SYNA3132 digitiser pointer ready";
+        }
         error = hid_i2c_synaptics_start(&device, 0x20);
         if (!error)
         {
@@ -66,8 +73,8 @@ static void reset_input (
 )
 {
     stats.resets++;
-    process_input_event(&(user_event_t){.type =
-                                            INPUT_RESET});
+    device.contact = 0;
+    input_release(&source);
 }
 
 void touchpad_poll (
@@ -95,14 +102,14 @@ void touchpad_poll (
             return;
         case HID_I2C_REPORT:
             stats.reports++;
-            process_input_event(&event);
+            input_pointer(&source, event);
             break;
         case HID_I2C_IGNORED:
             stats.ignored++;
             break;
         case HID_I2C_RESET:
             reset_input();
-            if (!hid_i2c_mouse_mode(&device))
+            if (!hid_i2c_input_mode(&device))
             {
                 stop("mouse mode restore failed");
                 return;

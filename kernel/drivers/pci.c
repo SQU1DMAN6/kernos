@@ -323,3 +323,23 @@ void pci_write_config16 (
     write_port16(CONFIG_DATA + (offset & 2), value);
     write_port32(CONFIG_ADDRESS, saved);
 }
+
+void pci_write_config32 (
+    const pci_device_t *device, unsigned offset, uint32_t value
+)
+{
+    if (offset >= 256 || (offset & 3))
+    {
+        return;
+    }
+    volatile uint8_t *window = config_windows[device - devices];
+    if (window)
+    {
+        *(volatile uint32_t *)(window + offset) = value;
+        return;
+    }
+    uint32_t saved = read_port32(CONFIG_ADDRESS);
+    write_port32(CONFIG_ADDRESS, port_config_address(device, offset));
+    write_port32(CONFIG_DATA, value);
+    write_port32(CONFIG_ADDRESS, saved);
+}

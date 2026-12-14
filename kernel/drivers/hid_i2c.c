@@ -34,10 +34,11 @@ static int command (
     );
 }
 
-int hid_i2c_mouse_mode (
+int hid_i2c_input_mode (
     hid_i2c_pointer_t *device
 )
 {
+    device->contact = 0;
     if (!device->mouse_feature)
     {
         return 1;
@@ -46,6 +47,7 @@ int hid_i2c_mouse_mode (
     // the device's relative Mouse collection.
     uint8_t packet[10] = {
         0, 0, 0x34, 0x03, 0, 0, 4, 0, 4, 0};
+    packet[9] = device->digitiser ? 3 : 0;
     store16(packet, device->command_register);
     store16(packet + 4, device->data_register);
     return device->transfer(
@@ -79,6 +81,79 @@ static int has_mouse_feature (
     return 0;
 }
 
+static int synaptics_digitiser_layout (
+    const uint8_t *descriptor, size_t length
+)
+{
+    // Finger records, contact count and button offsets
+    // below are specific to the captured 844-byte layout.
+    uint32_t fingerprint = UINT32_C(2166136261);
+    for (size_t i = 0; i < length; i++)
+    {
+        fingerprint = (fingerprint ^ descriptor[i]) *
+                      UINT32_C(16777619);
+    }
+    return length == 844 &&
+           fingerprint == UINT32_C(0xF0A745A0);
+}
+
+static hid_i2c_result_t digitiser_report (
+    hid_i2c_pointer_t *device,
+    const uint8_t *data,
+    size_t length,
+    user_event_t *event
+)
+{
+    if (length != 35 || data[33] > 5)
+    {
+        return HID_I2C_ERROR;
+    }
+    *event = (user_event_t){.type = INPUT_POINTER,
+                            .buttons = data[34] & 1};
+    int first = -1, active = -1;
+    for (unsigned i = 0; i < 5 && data[33]; i++)
+    {
+        unsigned at = 1 + i * 6;
+        if ((data[at] & 3) != 3)
+        {
+            continue;
+        }
+        if (first < 0)
+        {
+            first = at;
+        }
+        if (device->contact &&
+            ((data[at] >> 2) & 7) == device->contact_id)
+        {
+            active = at;
+        }
+    }
+    if (active < 0)
+    {
+        active = first;
+        device->contact = 0;
+    }
+    if (active >= 0)
+    {
+        uint16_t x = le16(data + active + 1),
+                 y = le16(data + active + 3);
+        if (x > 1392 || y > 972)
+        {
+            return HID_I2C_ERROR;
+        }
+        if (device->contact)
+        {
+            event->x = (int)x - device->contact_x;
+            event->y = (int)y - device->contact_y;
+        }
+        device->contact = 1;
+        device->contact_id = (data[active] >> 2) & 7;
+        device->contact_x = x;
+        device->contact_y = y;
+    }
+    return HID_I2C_REPORT;
+}
+
 hid_i2c_result_t hid_i2c_pointer_read (
     hid_i2c_pointer_t *device, user_event_t *event
 )
@@ -99,11 +174,20 @@ hid_i2c_result_t hid_i2c_pointer_read (
     uint16_t size = le16(packet);
     if (!size)
     {
+        device->contact = 0;
         return HID_I2C_RESET;
     }
     if (size < 3 || size > capacity)
     {
         return HID_I2C_ERROR;
+    }
+    if (device->digitiser)
+    {
+        return packet[2] == 3 ? digitiser_report(device,
+                                                 packet + 2,
+                                                 size - 2,
+                                                 event)
+                              : HID_I2C_IGNORED;
     }
     if (device->relative.id &&
         packet[2] != device->relative.id)
@@ -194,7 +278,15 @@ const char *hid_i2c_synaptics_start (
     }
     device->mouse_feature =
         has_mouse_feature(descriptor, descriptor_bytes);
-    return hid_i2c_mouse_mode(device)
+    if (device->digitiser &&
+        (!device->mouse_feature ||
+         !synaptics_digitiser_layout(descriptor,
+                                     descriptor_bytes) ||
+         device->maximum_input < 37))
+    {
+        return "digitiser report layout unsupported";
+    }
+    return hid_i2c_input_mode(device)
                ? 0
                : "mouse Input Mode failed";
 }

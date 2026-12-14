@@ -105,49 +105,81 @@ static const uint8_t key_positions[0x65] = {
     [0x64] = 0x2B,
 };
 
-static void emit_key (
-    const usb_keyboard_t *keyboard,
-    uint8_t key,
-    unsigned flags
+static uint8_t position (
+    unsigned usage
 )
 {
-    if (key)
+    static const uint8_t modifiers[] = {
+        0x1D, 0x2A, 0x38, 0xDB, 0x9D, 0x36, 0xB8, 0xDC};
+    if (usage >= 0xE0 && usage <= 0xE7)
     {
-        unsigned mods = keyboard->modifiers;
-        keyboard_key_event(
-            key & 0x7F,
-            key & EXTENDED,
-            ((mods & 0x22) ? INPUT_SHIFT : 0) |
-                ((mods & 0x11) ? INPUT_CTRL : 0) |
-                ((mods & 0x44) ? INPUT_ALT : 0) |
-                ((mods & 0x88) ? INPUT_SUPER : 0),
-            flags
-        );
+        return modifiers[usage - 0xE0];
     }
+    return usage < sizeof(key_positions)
+               ? key_positions[usage]
+               : 0;
 }
 
-static void emit_usage (
-    const usb_keyboard_t *keyboard,
-    uint8_t usage,
-    unsigned flags
+void usb_keyboard_reset (
+    usb_keyboard_t *keyboard
 )
 {
-    if (usage < sizeof(key_positions))
-    {
-        emit_key(keyboard, key_positions[usage], flags);
-    }
+    input_release(&keyboard->source);
+    keyboard->repeat = 0;
 }
 
-static int contains (
-    const uint8_t *keys, uint8_t usage
+void usb_keyboard_usages (
+    usb_keyboard_t *keyboard,
+    const uint8_t usages[32],
+    uint64_t now
 )
 {
-    for (unsigned i = 0; i < 6; i++)
+    uint8_t keys[32] = {0};
+    const unsigned first_modifier = 0xE0;
+    for (unsigned usage = 0; usage < 256; usage++)
     {
-        if (keys[i] == usage)
-            return 1;
+        uint8_t key = position(usage);
+        if (key &&
+            (usages[usage / 8] & (1U << (usage % 8))))
+        {
+            keys[key / 8] |= 1U << (key % 8);
+        }
     }
-    return 0;
+    for (unsigned usage = first_modifier;
+         usage < first_modifier + 8;
+         usage++)
+    {
+        uint8_t key = position(usage);
+        input_key(&keyboard->source,
+                  key,
+                  keys[key / 8] & (1U << (key % 8))
+                      ? INPUT_PRESS
+                      : 0);
+    }
+    for (unsigned key = 1; key < 256; key++)
+    {
+        unsigned mask = 1U << (key % 8);
+        int down = (keys[key / 8] & mask) != 0;
+        if (down ==
+            !!(keyboard->source.keys[key / 8] & mask))
+        {
+            continue;
+        }
+        input_key(&keyboard->source,
+                  key,
+                  down ? INPUT_PRESS : 0);
+        if (!down && keyboard->repeat == key)
+        {
+            keyboard->repeat = 0;
+        }
+        if (down && key != position(CAPS_LOCK) &&
+            key != position(ENTER) &&
+            key != position(KEYPAD_ENTER))
+        {
+            keyboard->repeat = key;
+            keyboard->repeat_at = now + 450;
+        }
+    }
 }
 
 void usb_keyboard_report (
@@ -156,65 +188,18 @@ void usb_keyboard_report (
     uint64_t now
 )
 {
+    uint8_t usages[32] = {[0xE0 / 8] = report[0]};
     for (unsigned i = 2; i < 8; i++)
     {
-        if (report[i] > 0 && report[i] < 4)
+        unsigned usage = report[i];
+        if (usage && usage < 4)
         {
-            *keyboard = (usb_keyboard_t){0};
-            process_input_event(&(user_event_t){
-                .type = INPUT_RESET});
+            usb_keyboard_reset(keyboard);
             return;
         }
+        usages[usage / 8] |= 1U << (usage % 8);
     }
-
-    unsigned changed = keyboard->modifiers ^ report[0];
-    keyboard->modifiers = report[0];
-    static const uint8_t modifier_keys[] = {0x1D,
-                                            0x2A,
-                                            0x38,
-                                            EXTENDED | 0x5B,
-                                            EXTENDED | 0x1D,
-                                            0x36,
-                                            EXTENDED | 0x38,
-                                            EXTENDED |
-                                                0x5C};
-    for (unsigned i = 0; i < sizeof(modifier_keys); i++)
-    {
-        unsigned bit = 1U << i;
-        if (changed & bit)
-        {
-            emit_key(keyboard,
-                     modifier_keys[i],
-                     (report[0] & bit) ? INPUT_PRESS : 0);
-        }
-    }
-    for (unsigned i = 0; i < sizeof(keyboard->keys); i++)
-    {
-        uint8_t usage = keyboard->keys[i];
-        if (usage && !contains(report + 2, usage))
-        {
-            emit_usage(keyboard, usage, 0);
-        }
-    }
-    if (!contains(report + 2, keyboard->repeat))
-        keyboard->repeat = 0;
-    for (unsigned i = 2; i < 8; i++)
-    {
-        uint8_t usage = report[i];
-        if (!usage || contains(keyboard->keys, usage))
-            continue;
-        emit_usage(keyboard, usage, INPUT_PRESS);
-        if (usage < sizeof(key_positions) &&
-            key_positions[usage] && usage != CAPS_LOCK &&
-            usage != ENTER && usage != KEYPAD_ENTER)
-        {
-            keyboard->repeat = usage;
-            keyboard->repeat_at = now + 450;
-        }
-    }
-    memcpy(keyboard->keys,
-           report + 2,
-           sizeof(keyboard->keys));
+    usb_keyboard_usages(keyboard, usages, now);
 }
 
 void usb_keyboard_repeat (
@@ -223,9 +208,9 @@ void usb_keyboard_repeat (
 {
     if (keyboard->repeat && now >= keyboard->repeat_at)
     {
-        emit_usage(keyboard,
-                   keyboard->repeat,
-                   INPUT_PRESS | INPUT_REPEAT);
+        input_key(&keyboard->source,
+                  keyboard->repeat,
+                  INPUT_PRESS | INPUT_REPEAT);
         keyboard->repeat_at = now + 40;
     }
 }

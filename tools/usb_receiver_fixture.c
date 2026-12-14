@@ -50,6 +50,15 @@ static uint8_t mouse_descriptor[] = {
     0x01, 0x85, 0x03, 0x09, 0xe9, 0x15, 0x00, 0x25, 0x01,
     0x81, 0x02, 0xc0};
 
+static uint8_t dj_descriptor[] = {
+    0x06, 0,    0xFF, 0x09, 4,    0xA1, 1,    0x85, 0x20,
+    0x75, 8,    0x95, 14,   0x15, 0,    0x26, 0xFF, 0,
+    0x09, 0x41, 0x81, 0,    0x09, 0x41, 0x91, 0,    0xC0};
+static uint8_t key_descriptor[] = {
+    0x05, 1,    0x09, 6,    0xA1, 1,    0x05, 7,    0x85,
+    5,    0x19, 0xE0, 0x29, 0xE7, 0x15, 0,    0x25, 1,
+    0x75, 1,    0x95, 8,    0x81, 2,    0x85, 6,    0x19,
+    4,    0x29, 0x0B, 0x81, 2,    0xC0};
 static uint8_t configuration_descriptor[] = {
     9,
     2,
@@ -109,6 +118,31 @@ static uint8_t configuration_descriptor[] = {
     3,
     20,
     0,
+    2,
+    9,
+    4,
+    2,
+    0,
+    1,
+    3,
+    0,
+    0,
+    0,
+    9,
+    0x21,
+    0x11,
+    1,
+    0,
+    1,
+    0x22,
+    sizeof(dj_descriptor),
+    0,
+    7,
+    5,
+    0x83,
+    3,
+    32,
+    0,
     2};
 
 typedef struct
@@ -117,6 +151,8 @@ typedef struct
     int in, out;
     uint8_t configuration;
     int connected, hello, receiving, report_mode;
+    int unifying, report_keyboard, dj_enabled, dj_query,
+        dj_receiving, key_receiving;
 } fixture_t;
 
 static int transfer (
@@ -155,6 +191,20 @@ static void log_message (
     }
 }
 
+static void packet (
+    fixture_t *fixture,
+    uint8_t endpoint,
+    uint8_t *data,
+    unsigned size
+)
+{
+    struct usb_redir_interrupt_packet_header header = {
+        .endpoint = endpoint, .length = size};
+    usbredirparser_send_interrupt_packet(
+        fixture->parser, 0, &header, data, size
+    );
+}
+
 static void connect_receiver (
     fixture_t *fixture
 )
@@ -185,6 +235,30 @@ static void connect_receiver (
         .vendor_id = 0x046d,
         .product_id = 0xc534,
         .device_version_bcd = 0x2900};
+    if (fixture->unifying)
+    {
+        interfaces.interface_count = 3;
+        interfaces.interface[2] = 2;
+        interfaces.interface_class[2] = 3;
+        endpoints.type[19] = usb_redir_type_interrupt;
+        endpoints.max_packet_size[19] = 32;
+        endpoints.interval[19] = 2;
+        endpoints.interface[19] = 2;
+        identity.product_id = 0xc52b;
+        device_descriptor[10] = 0x2b;
+        configuration_descriptor[2] =
+            sizeof(configuration_descriptor);
+        configuration_descriptor[4] = 3;
+    }
+    if (fixture->report_keyboard)
+    {
+        interfaces.interface_subclass[0] = 0;
+        interfaces.interface_protocol[0] = 0;
+        configuration_descriptor[15] =
+            configuration_descriptor[16] = 0;
+        configuration_descriptor[25] =
+            sizeof(key_descriptor);
+    }
     fixture->connected = 1;
     usbredirparser_send_interface_info(fixture->parser,
                                        &interfaces);
@@ -213,6 +287,8 @@ static void reset (
     fixture->configuration = 0;
     fixture->receiving = 0;
     fixture->report_mode = 0;
+    fixture->key_receiving = fixture->dj_receiving =
+        fixture->dj_enabled = fixture->dj_query = 0;
 }
 
 static void configuration (
@@ -249,6 +325,12 @@ static void start_interrupt (
     struct usb_redir_interrupt_receiving_status_header
         status = {.endpoint = header->endpoint,
                   .status = usb_redir_inval};
+    if (header->endpoint == KEYBOARD_ENDPOINT)
+    {
+        status.status = usb_redir_success;
+        fixture->key_receiving = 1;
+        fprintf(stderr, "Keyboard endpoint receiving\n");
+    }
     if (header->endpoint == MOUSE_ENDPOINT &&
         fixture->report_mode)
     {
@@ -256,9 +338,23 @@ static void start_interrupt (
         fixture->receiving = 1;
         fprintf(stderr, "Mouse endpoint receiving\n");
     }
+    if (header->endpoint == 0x83 && fixture->dj_enabled &&
+        fixture->dj_query)
+    {
+        status.status = usb_redir_success;
+        fixture->dj_receiving = 1;
+    }
     usbredirparser_send_interrupt_receiving_status(
         fixture->parser, id, &status
     );
+    if (header->endpoint == 0x83 && fixture->dj_receiving)
+    {
+        uint8_t keyboard[15] = {0x20, 1, 0x41, 0, 0, 0, 2};
+        uint8_t mouse[15] = {0x20, 2, 0x41, 0, 0, 0, 4};
+        packet(fixture, 0x83, keyboard, sizeof(keyboard));
+        packet(fixture, 0x83, mouse, sizeof(mouse));
+        fprintf(stderr, "DJ notifications sent\n");
+    }
 }
 
 static void stop_interrupt (
@@ -305,9 +401,20 @@ static void control (
             break;
         case 2:
             reply = configuration_descriptor;
-            size = sizeof(configuration_descriptor);
+            size = configuration_descriptor[2];
             break;
         case 0x22:
+            if (header->index == 0 &&
+                fixture->report_keyboard)
+            {
+                reply = key_descriptor;
+                size = sizeof(key_descriptor);
+            }
+            if (header->index == 2 && fixture->unifying)
+            {
+                reply = dj_descriptor;
+                size = sizeof(dj_descriptor);
+            }
             if (header->index == 1)
             {
                 reply = mouse_descriptor;
@@ -322,6 +429,11 @@ static void control (
             header->status = usb_redir_success;
         }
     }
+    if (header->requesttype == 0x21 && !header->index &&
+        header->request == 0x0b && !header->value)
+    {
+        header->status = usb_redir_success;
+    }
     if (header->requesttype == 0x21 && header->index == 1)
     {
         if (header->request == 0x0b && header->value == 1)
@@ -333,6 +445,28 @@ static void control (
         }
         if (header->request == 0x0a)
         {
+            header->status = usb_redir_success;
+        }
+    }
+    if (header->requesttype == 2 && header->request == 1 &&
+        !header->value && header->index == MOUSE_ENDPOINT)
+    {
+        header->status = usb_redir_success;
+        fprintf(stderr, "Mouse endpoint halt cleared\n");
+    }
+    if (fixture->unifying && header->requesttype == 0x21 &&
+        header->index == 2 && header->request == 9 &&
+        header->value == 0x0220 && length == 15 &&
+        data[0] == 0x20 && data[1] == 0xFF)
+    {
+        if (data[2] == 0x80 && data[3] == 0x3F)
+        {
+            fixture->dj_enabled = 1;
+            header->status = usb_redir_success;
+        }
+        if (data[2] == 0x81 && fixture->dj_enabled)
+        {
+            fixture->dj_query = 1;
             header->status = usb_redir_success;
         }
     }
@@ -369,20 +503,71 @@ static void report (
     }
     unsigned axes = ((unsigned)x & 0xfff) |
                     (((unsigned)y & 0xfff) << 12);
-    uint8_t packet[] = {id,
-                        buttons,
-                        buttons >> 8,
-                        axes,
-                        axes >> 8,
-                        axes >> 16,
-                        wheel,
-                        0};
-    struct usb_redir_interrupt_packet_header header = {
-        .endpoint = MOUSE_ENDPOINT,
-        .length = id == 2 ? sizeof(packet) : 2};
-    usbredirparser_send_interrupt_packet(
-        fixture->parser, 0, &header, packet, header.length
-    );
+    if (fixture->unifying)
+    {
+        uint8_t dj[15] = {0x20,
+                          2,
+                          id,
+                          buttons,
+                          buttons >> 8,
+                          axes,
+                          axes >> 8,
+                          axes >> 16,
+                          wheel,
+                          0};
+        packet(fixture, 0x83, dj, sizeof(dj));
+    }
+    else
+    {
+        uint8_t mouse[] = {id,
+                           buttons,
+                           buttons >> 8,
+                           axes,
+                           axes >> 8,
+                           axes >> 16,
+                           wheel,
+                           0};
+        packet(fixture,
+               MOUSE_ENDPOINT,
+               mouse,
+               id == 2 ? sizeof(mouse) : 2);
+    }
+}
+
+static void key (
+    fixture_t *fixture, unsigned modifiers, unsigned usage
+)
+{
+    if (!fixture->key_receiving)
+    {
+        exit(1);
+    }
+    if (fixture->unifying)
+    {
+        uint8_t dj[15] = {0x20, 1, 1, modifiers, usage};
+        packet(fixture, 0x83, dj, sizeof(dj));
+    }
+    else if (fixture->report_keyboard)
+    {
+        uint8_t mod[] = {5, modifiers};
+        uint8_t keys[] = {6,
+                          usage >= 4 && usage <= 11
+                              ? 1U << (usage - 4)
+                              : 0};
+        packet(
+            fixture, KEYBOARD_ENDPOINT, mod, sizeof(mod)
+        );
+        packet(
+            fixture, KEYBOARD_ENDPOINT, keys, sizeof(keys)
+        );
+    }
+    else
+    {
+        uint8_t boot[8] = {modifiers, 0, usage};
+        packet(
+            fixture, KEYBOARD_ENDPOINT, boot, sizeof(boot)
+        );
+    }
 }
 
 static int command (
@@ -411,6 +596,27 @@ static int command (
         );
         fprintf(stderr, "Receiver disconnected\n");
     }
+    else if (sscanf(line, "key %u %u", &id, &buttons) == 2)
+    {
+        key(fixture, id, buttons);
+    }
+    else if (!strcmp(line, "stall-pointer\n"))
+    {
+        struct usb_redir_interrupt_packet_header header = {
+            .endpoint = MOUSE_ENDPOINT,
+            .status = usb_redir_stall};
+        usbredirparser_send_interrupt_packet(
+            fixture->parser, 0, &header, NULL, 0
+        );
+    }
+    else if (!strcmp(line, "short\n"))
+    {
+        uint8_t short_packet[] = {6};
+        packet(fixture,
+               KEYBOARD_ENDPOINT,
+               short_packet,
+               sizeof(short_packet));
+    }
     else if (sscanf(line,
                     "%u %u %d %d %d",
                     &id,
@@ -435,7 +641,7 @@ int main (
     int argc, char **argv
 )
 {
-    if (argc != 3)
+    if (argc != 4)
     {
         return 1;
     }
@@ -443,7 +649,10 @@ int main (
     fixture_t fixture = {
         .in = open(argv[1], O_RDWR | O_NONBLOCK),
         .out = open(argv[2], O_RDWR | O_NONBLOCK),
-        .parser = usbredirparser_create()};
+        .parser = usbredirparser_create(),
+        .unifying = !strcmp(argv[3], "unifying"),
+        .report_keyboard =
+            !strcmp(argv[3], "report-keyboard")};
     if (fixture.in < 0 || fixture.out < 0 ||
         !fixture.parser)
     {

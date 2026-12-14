@@ -1,3 +1,4 @@
+#include "../kernel/include/disk_endian.h"
 #include "../kernel/include/elitebook_touchpad.h"
 #include "../kernel/include/i2c_designware.h"
 #include "../kernel/include/io.h"
@@ -24,7 +25,7 @@ static struct
     uint8_t fifo[FIFO], outgoing[10], report, packet[64];
     unsigned head, tail, written, read_at, read_size;
     int enable, power, reset, mode, awaiting_mode, stop,
-        abort, active;
+        abort, active, digitiser;
     const uint8_t *reply;
 } model;
 
@@ -64,6 +65,19 @@ static void new_report (
     model.packet[5] = model.report == 'u'   ? (uint8_t)-35
                       : model.report == 'n' ? 35
                                             : 0;
+    if (model.digitiser && model.report != 'z')
+    {
+        char request = model.report;
+        model.packet[0] = request == 's' ? 8 : 37;
+        model.packet[2] = 3;
+        model.packet[3] = request == 't' ? 0 : 7;
+        store16(model.packet + 4,
+                request == 'p' ? 400 : 120);
+        store16(model.packet + 6,
+                request == 'p' ? 300 : 80);
+        model.packet[35] = request == 't' ? 0 : 1;
+        model.packet[36] = request == 'p';
+    }
     model.read_size = sizeof(model.packet);
     model.reply = model.packet;
 }
@@ -118,19 +132,21 @@ static void finish_write (
             fixture_failure("SET_POWER or RESET");
         }
     }
-    CHECK(model.written == 10 && model.reset &&
-          model.awaiting_mode &&
-          model.outgoing[2] == 0x34 &&
-          model.outgoing[3] == 3 &&
-          model.outgoing[4] == 0x23 &&
-          model.outgoing[5] == 0 &&
-          model.outgoing[6] == 4 &&
-          model.outgoing[7] == 0 &&
-          model.outgoing[8] == 4 && model.outgoing[9] == 0);
+    CHECK(
+        model.written == 10 && model.reset &&
+        model.awaiting_mode && model.outgoing[2] == 0x34 &&
+        model.outgoing[3] == 3 &&
+        model.outgoing[4] == 0x23 &&
+        model.outgoing[5] == 0 && model.outgoing[6] == 4 &&
+        model.outgoing[7] == 0 && model.outgoing[8] == 4 &&
+        model.outgoing[9] == (model.digitiser ? 3 : 0)
+    );
     model.mode++;
     model.awaiting_mode = 0;
     serial_write_string(
-        "[ I2C FIXTURE ] Relative mode selected\n"
+        model.digitiser
+            ? "[ I2C FIXTURE ] Digitiser mode selected\n"
+            : "[ I2C FIXTURE ] Relative mode selected\n"
     );
 }
 
@@ -272,7 +288,8 @@ const char *__wrap_elitebook_touchpad_bind (
     const boot_info_t *boot, hid_i2c_pointer_t *device
 )
 {
-    (void)boot;
+    model.digitiser =
+        boot_has_option(boot, "touchpad-digitiser");
     write_port(COM2 + 1, 0);
     write_port(COM2 + 3, 0x80);
     write_port(COM2, 1);

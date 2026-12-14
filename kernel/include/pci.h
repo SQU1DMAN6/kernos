@@ -19,12 +19,32 @@ typedef struct
 void pci_init (void);
 uint32_t pci_read_config32 (const pci_device_t *device,
                             unsigned offset);
+void pci_write_config32 (const pci_device_t *device,
+                         unsigned offset,
+                         uint32_t value);
 void pci_write_config16 (const pci_device_t *device,
                          unsigned offset,
                          uint16_t value);
 uint16_t pci_update_command (const pci_device_t *device,
                              uint16_t set,
                              uint16_t clear);
+typedef struct
+{
+    uint64_t base, size;
+    uint32_t low, high;
+    int wide;
+} pci_memory_bar_t;
+
+int pci_memory_bar (const pci_device_t *device,
+                    unsigned offset,
+                    pci_memory_bar_t *bar);
+int pci_probe_bar (const pci_device_t *device,
+                   unsigned offset,
+                   pci_memory_bar_t *bar);
+int pci_set_bar (const pci_device_t *device,
+                 unsigned offset,
+                 const pci_memory_bar_t *bar,
+                 uint64_t address);
 const pci_device_t *pci_device_at (size_t index);
 size_t pci_device_count (void);
 size_t pci_discovered_count (void);

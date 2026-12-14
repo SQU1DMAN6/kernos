@@ -167,7 +167,8 @@ def pointer_input(vm, usb):
         colour(vm, 305, 85, GREEN)
         vm.call("device_del", id="session-mouse")
         wait_for(lambda: "pointer disconnected" in vm.log())
-        colour(vm, 365, 85, ORANGE)
+        colour(vm, 305, 85, CYAN)
+        colour(vm, 365, 85, BASE)
     vm.screenshot("input-and-focus")
 
 

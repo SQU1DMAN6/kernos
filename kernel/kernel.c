@@ -19,11 +19,13 @@
 #include "include/terminal.h"
 #include "include/timer.h"
 #include "include/touchpad.h"
+#include "include/elitebook_touchpad.h"
 #include "include/version.h"
 #include "include/vfs.h"
 #include "include/xhci.h"
 
 #define MB_FRAMEBUFFER_RGB 1
+#define BOOT_INPUT_POLL_MS 1200
 
 struct mb_framebuffer
 {
@@ -100,6 +102,24 @@ static void log_cpu_mode (
     serial_write_hex32(cs);
     serial_write_string(" CR3 ");
     serial_write_hex64(cr3);
+    serial_write_char('\n');
+}
+
+static void poll_boot_input (
+    void
+)
+{
+    serial_write_string(
+        "[ INPUT ] Polling devices before first prompt\n"
+    );
+    uint64_t start = clock_ms();
+    while (clock_ms() - start < BOOT_INPUT_POLL_MS)
+    {
+        keyboard_poll_sources();
+        __asm__ volatile("pause");
+    }
+    serial_write_string("[ INPUT ] Initial USB keyboards ");
+    serial_write_hex32(xhci_keyboard_count());
     serial_write_char('\n');
 }
 
@@ -191,6 +211,7 @@ void kmain (
     acpi_init(&boot);
     clock_init();
     pci_init();
+    elitebook_touchpad_capture();
     ahci_init();
     nvme_init();
     storage_init();
@@ -300,6 +321,25 @@ void kmain (
     kprint("\nWelcome to Kernos " KERNOS_VERSION
            ", written by Quan Thai\n"
            "Type 'help' for info on commands.\n\n");
+    int input_diagnostic =
+        boot_has_option(&boot, "input-diag");
+    // Initialise USB input before exposing the first
+    // prompt on a machine that depends on USB. Use the
+    // same pre-interrupt polling as the diagnostic boot.
+    if (input_diagnostic || (usb_hosts && !keyboard))
+    {
+        poll_boot_input();
+    }
+    if (input_diagnostic)
+    {
+        kprint("[ INPUT ] xHCI controllers started: ");
+        kprint_uint(usb_hosts);
+        kprint(", active keyboards: ");
+        kprint_uint(xhci_keyboard_count());
+        kprint("\n[ INPUT ] I2C touchpad: ");
+        kprint(touchpad_stats().status);
+        kprintln();
+    }
     shell_prompt();
     render_terminal();
     serial_write_string("[ BOOT ] Shell prompt drawn\n");

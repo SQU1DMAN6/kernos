@@ -162,3 +162,9 @@ test-elitebook-gpio:
 	mkdir -p $(BUILD)
 	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -fsanitize=undefined tools/test_elitebook_gpio.c kernel/arch/x86_64/elitebook_gpio.c -o $(BUILD)/test-elitebook-gpio
 	$(BUILD)/test-elitebook-gpio doc/archftrhardware/dsdt.dat
+
+.PHONY: test-elitebook-pci
+test-elitebook-pci:
+	mkdir -p $(BUILD)
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -fsanitize=undefined tools/test_elitebook_pci.c kernel/drivers/elitebook_touchpad.c kernel/drivers/pci_bar.c kernel/arch/x86_64/elitebook_gpio.c -o $(BUILD)/test-elitebook-pci
+	$(BUILD)/test-elitebook-pci doc/archftrhardware/dsdt.dat

@@ -202,6 +202,22 @@ int elitebook_touchpad_nvs (
                                    'N',
                                    'V',
                                    'L'};
+    static const uint8_t hbnv[] = {0x5B,
+                                   0x80,
+                                   'H',
+                                   'B',
+                                   'N',
+                                   'V',
+                                   0,
+                                   'H',
+                                   'B',
+                                   'N',
+                                   'B',
+                                   'H',
+                                   'B',
+                                   'N',
+                                   'L'};
+    elitebook_nvs_field_t host = {0};
     for (const uint8_t *p = begin; end - p >= 7; p++)
     {
         if (matches(p, gnvs, sizeof(gnvs)))
@@ -215,6 +231,16 @@ int elitebook_touchpad_nvs (
                                 "GPDI",
                                 32,
                                 &resources->gpdi))
+            {
+                return 0;
+            }
+            resources->wiring = resources->gpdi;
+            if (!field(next,
+                       end,
+                       "GNVS",
+                       "TPDM",
+                       8,
+                       &resources->wiring))
             {
                 return 0;
             }
@@ -246,6 +272,17 @@ int elitebook_touchpad_nvs (
             }
             resources->sideband = (elitebook_nvs_field_t){
                 .base = base, .size = length};
+            resources->chipset = resources->sideband;
+            if (!field(next + sizeof(pnva),
+                       end,
+                       "PNVA",
+                       "PCHS",
+                       16,
+                       &resources->chipset))
+            {
+                resources->chipset =
+                    (elitebook_nvs_field_t){0};
+            }
             if (!field(next + sizeof(pnva),
                        end,
                        "PNVA",
@@ -256,13 +293,57 @@ int elitebook_touchpad_nvs (
                 return 0;
             }
         }
-        if (resources->gpdi.offset &&
-            resources->sideband.offset)
+        if (end - p >= 5 && matches(p,
+                                    "\x08"
+                                    "HBNB",
+                                    5))
         {
-            return 1;
+            const uint8_t *next = p + 5;
+            uint64_t base, length;
+            if (integer(&next, end, &base) &&
+                end - next >= 5 &&
+                matches(next,
+                        "\x08"
+                        "HBNL",
+                        5))
+            {
+                next += 5;
+                if (integer(&next, end, &length) &&
+                    base >= 4096 && length >= 30 &&
+                    length <= 4096 &&
+                    base <= UINT64_MAX - length)
+                {
+                    host = (elitebook_nvs_field_t){
+                        .base = base, .size = length};
+                }
+            }
+        }
+        if (host.size &&
+            (size_t)(end - p) >= sizeof(hbnv) &&
+            matches(p, hbnv, sizeof(hbnv)))
+        {
+            resources->mmio32 = resources->mmio32_length =
+                host;
+            if (!field(p + sizeof(hbnv),
+                       end,
+                       "HBNV",
+                       "M32B",
+                       32,
+                       &resources->mmio32) ||
+                !field(p + sizeof(hbnv),
+                       end,
+                       "HBNV",
+                       "M32L",
+                       32,
+                       &resources->mmio32_length))
+            {
+                resources->mmio32 =
+                    (elitebook_nvs_field_t){0};
+            }
         }
     }
-    return 0;
+    return resources->gpdi.offset &&
+           resources->sideband.offset;
 }
 
 uint64_t elitebook_touchpad_pad (
