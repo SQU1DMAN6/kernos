@@ -12,3 +12,4 @@ kernos.iso
 
 /.flash-programs
 /flash/**/*.elf
+/flash/system/iso

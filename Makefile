@@ -33,6 +33,7 @@ $(GRUB_DIR)/grub.cfg: grub.cfg
 	cp $< $@
 
 $(KERNEL).iso: $(BOOT_DIR)/$(KERNEL) $(GRUB_DIR)/grub.cfg flash-apps tools/package_flash.py tools/iso_time.c
+	cp -r $(ISO_DIR) flash/system/.
 	python3 tools/package_flash.py "$(GRUB_MKRESCUE)" "$(HOSTCC)" $@ $(BOOT_DIR) $(BUILD) flash
 
 USER_SOURCES := $(shell find user -name '*.c' | sort)
@@ -67,7 +68,7 @@ run-nvme: iso
 		-device nvme,drive=kernos_disk,serial=KERNOS07
 
 clean:
-	rm -rf $(BUILD) $(ISO_DIR) $(KERNEL).iso compile_commands.json .flash-programs
+	rm -rf $(BUILD) $(ISO_DIR) $(KERNEL).iso flash/system/$(ISO_DIR) compile_commands.json .flash-programs
 	find flash/ -type f -name "*.elf" -delete
 
 -include $(SOURCES:%.c=$(BUILD)/%.d)
