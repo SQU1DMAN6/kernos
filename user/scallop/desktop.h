@@ -50,6 +50,8 @@ typedef struct
     int anchor_x, anchor_y;
     uint8_t consumed[384];
     const char *message, *terminal;
+    uint64_t wallpaper_pid, wallpaper_view,
+        wallpaper_revision;
     uint64_t frames, pixels, cycles;
 } desktop_t;
 

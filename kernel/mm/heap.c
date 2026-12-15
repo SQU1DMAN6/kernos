@@ -14,6 +14,7 @@ typedef struct heap_block
 } __attribute__((aligned(HEAP_ALIGNMENT))) heap_block_t;
 
 static heap_block_t *heap_head;
+static size_t heap_bytes;
 
 int heap_init (
     void
@@ -29,42 +30,78 @@ int heap_init (
         .size = KERNEL_HEAP_SIZE - sizeof(*heap_head),
         .free = 1,
     };
+    heap_bytes = KERNEL_HEAP_SIZE;
     return 1;
+}
+
+static heap_block_t *grow (
+    size_t size
+)
+{
+    const size_t increment = 64 * 1024;
+    if (!heap_head ||
+        size > SIZE_MAX - sizeof(heap_block_t) - increment)
+    {
+        return 0;
+    }
+    size_t bytes =
+        (size + sizeof(heap_block_t) + increment - 1) &
+        ~(increment - 1);
+    size_t pages = bytes / PAGE_SIZE;
+    if (pages > pmm_available_pages() ||
+        pmm_available_pages() - pages < 32)
+    {
+        return 0;
+    }
+    heap_block_t *block =
+        (void *)(uintptr_t)pmm_alloc(pages,
+                                     BOOT_IDENTITY_LIMIT);
+    if (!block)
+    {
+        return 0;
+    }
+    *block = (heap_block_t){.size = bytes - sizeof(*block),
+                            .next = heap_head,
+                            .free = 1};
+    heap_head = block;
+    heap_bytes += bytes;
+    return block;
 }
 
 void *kmalloc (
     size_t size
 )
 {
-    if (!size ||
-        size > KERNEL_HEAP_SIZE - sizeof(heap_block_t))
+    if (!size || size > SIZE_MAX - HEAP_ALIGNMENT -
+                            sizeof(heap_block_t))
+    {
         return 0;
+    }
     size = (size + HEAP_ALIGNMENT - 1) &
            ~(size_t)(HEAP_ALIGNMENT - 1);
-
-    for (heap_block_t *block = heap_head; block;
-         block = block->next)
+    heap_block_t *block = heap_head;
+    while (block && (!block->free || block->size < size))
     {
-        if (!block->free || block->size < size)
-            continue;
-
-        if (block->size >=
-            size + sizeof(*block) + HEAP_ALIGNMENT)
-        {
-            heap_block_t *next =
-                (void *)((uint8_t *)(block + 1) + size);
-            *next = (heap_block_t){
-                .size = block->size - size - sizeof(*block),
-                .next = block->next,
-                .free = 1,
-            };
-            block->size = size;
-            block->next = next;
-        }
-        block->free = 0;
-        return block + 1;
+        block = block->next;
     }
-    return 0;
+    if (!block && !(block = grow(size)))
+    {
+        return 0;
+    }
+    if (block->size - size >=
+        sizeof(*block) + HEAP_ALIGNMENT)
+    {
+        heap_block_t *next =
+            (void *)((uint8_t *)(block + 1) + size);
+        *next = (heap_block_t){.size = block->size - size -
+                                       sizeof(*block),
+                               .next = block->next,
+                               .free = 1};
+        block->size = size;
+        block->next = next;
+    }
+    block->free = 0;
+    return block + 1;
 }
 
 void kfree (
@@ -80,7 +117,9 @@ void kfree (
     for (heap_block_t *current = heap_head;
          current && current->next;)
     {
-        if (current->free && current->next->free)
+        if (current->free && current->next->free &&
+            (uintptr_t)(current + 1) + current->size ==
+                (uintptr_t)current->next)
         {
             current->size +=
                 sizeof(*current) + current->next->size;
@@ -95,7 +134,7 @@ size_t heap_total (
     void
 )
 {
-    return KERNEL_HEAP_SIZE;
+    return heap_bytes;
 }
 
 size_t heap_used (
@@ -130,8 +169,8 @@ size_t heap_allocation_cost (
     size_t size
 )
 {
-    if (!size ||
-        size > KERNEL_HEAP_SIZE - sizeof(heap_block_t))
+    if (!size || size > SIZE_MAX - HEAP_ALIGNMENT -
+                            sizeof(heap_block_t))
     {
         return 0;
     }

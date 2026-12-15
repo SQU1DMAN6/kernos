@@ -54,9 +54,9 @@ def run(output, image, binary, profile):
             runtime = extract_iso(image, "/boot/runtime.tar", temp / "runtime.tar")
             kernel = extract_iso(image, "/boot/kernos", temp / "kernos")
             grub = extract_iso(image, "/boot/grub/grub.cfg", temp / "grub.cfg").read_text()
-            entry = 1 if profile == "input-diag" else 2
+            flags = "input-diag" if profile == "input-diag" else "input-diag no-touchpad"
             iso = staged_iso(temp, kernel, lambda _: grub.replace(
-                "set default=0", f"set default={entry}", 1), runtime=runtime)
+                "kernos runtime", f"kernos runtime {flags}", 1), runtime=runtime)
 
         extra = list(TOWER)
         serial = temp / "receiver"

@@ -193,6 +193,110 @@ static int skip_data (
     return name(aml, 0, 0);
 }
 
+typedef struct
+{
+    struct
+    {
+        const uint8_t *name;
+        unsigned args;
+    } entries[512];
+    unsigned used;
+} methods_t;
+
+static int
+term (aml_t *aml, const methods_t *methods, unsigned depth);
+
+static int invocation (
+    aml_t *aml, const methods_t *methods, unsigned depth
+)
+{
+    aml_t cursor = *aml;
+    if (cursor.at < cursor.end && *cursor.at == '\\')
+    {
+        cursor.at++;
+    }
+    const uint8_t *segment = cursor.at;
+    if (cursor.end - segment < 4 || !depth)
+    {
+        return 0;
+    }
+    for (unsigned i = 0; i < methods->used; i++)
+    {
+        if (strncmp((const char *)segment,
+                    (const char *)methods->entries[i].name,
+                    4))
+        {
+            cursor.at += 4;
+            for (unsigned j = 0;
+                 j < methods->entries[i].args;
+                 j++)
+            {
+                if (!term(&cursor, methods, depth - 1))
+                {
+                    return 0;
+                }
+            }
+            *aml = cursor;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Skip a bounded term without running firmware code.
+static int term (
+    aml_t *aml, const methods_t *methods, unsigned depth
+)
+{
+    if (!depth || aml->at == aml->end)
+    {
+        return 0;
+    }
+    unsigned op = *aml->at;
+    if (op >= 0x60 && op <= 0x6E)
+    {
+        return skip(aml, 1);
+    }
+    if (op == 0x5B && aml->end - aml->at >= 2 &&
+        (aml->at[1] == 0x30 || aml->at[1] == 0x31 ||
+         aml->at[1] == 0x33))
+    {
+        return skip(aml, 2);
+    }
+    unsigned operands;
+    switch (op)
+    {
+    case 0x70: // Store
+    case 0x80: // Not
+    case 0x96: // ToBuffer
+    case 0x99: // ToInteger
+        operands = 2;
+        break;
+    case 0x72: // Add
+    case 0x74: // Subtract
+    case 0x77: // Multiply
+    case 0x79: // ShiftLeft
+    case 0x7A: // ShiftRight
+    case 0x7B: // And
+    case 0x7D: // Or
+    case 0x7F: // Xor
+        operands = 3;
+        break;
+    default:
+        return invocation(aml, methods, depth - 1) ||
+               skip_data(aml);
+    }
+    aml->at++;
+    for (unsigned i = 0; i < operands; i++)
+    {
+        if (!term(aml, methods, depth - 1))
+        {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static int sleep_package (
     aml_t *aml, unsigned values[2]
 )
@@ -219,7 +323,7 @@ static int sleep_package (
 }
 
 static int skip_extended (
-    aml_t *aml
+    aml_t *aml, const methods_t *methods
 )
 {
     unsigned op;
@@ -230,17 +334,44 @@ static int skip_extended (
         return package(aml, &body);
     if (op == 0x80)
         return name(aml, 0, 0) && skip(aml, 1) &&
-               skip_data(aml) && skip_data(aml);
+               term(aml, methods, 12) &&
+               term(aml, methods, 12);
     if (op == 1 || op == 2)
         return name(aml, 0, 0) && skip(aml, op == 1);
     return 0;
+}
+
+static int external (
+    aml_t *aml, methods_t *methods
+)
+{
+    const uint8_t *segment = aml->at;
+    if (segment < aml->end && *segment == '\\')
+    {
+        segment++;
+    }
+    unsigned type, arguments;
+    if (!name(aml, 0, 0) || !byte(aml, &type) ||
+        !byte(aml, &arguments))
+    {
+        return 0;
+    }
+    if (type == 8 && aml->at - segment == 6 &&
+        arguments <= 7 && methods->used < 512)
+    {
+        unsigned i = methods->used++;
+        methods->entries[i].name = segment;
+        methods->entries[i].args = arguments;
+    }
+    return 1;
 }
 
 static int root_objects (
     aml_t aml,
     unsigned depth,
     int *found,
-    unsigned values[2]
+    unsigned values[2],
+    methods_t *methods
 )
 {
     while (aml.at < aml.end)
@@ -266,14 +397,61 @@ static int root_objects (
             if (!package(&aml, &body) ||
                 !name(&body, &root, 0))
                 return 0;
-            if (root && (!depth || !root_objects(body,
-                                                 depth - 1,
-                                                 found,
-                                                 values)))
+            if (root &&
+                (!depth ||
+                 !root_objects(
+                     body, depth - 1, found, values, methods
+                 )))
                 return 0;
             break;
         case 0x14: // Method
+        {
+            if (!package(&aml, &body))
+            {
+                return 0;
+            }
+            if (body.at < body.end && *body.at == '\\')
+            {
+                body.at++;
+            }
+            const uint8_t *segment = body.at;
+            if (!name(&body, 0, &s5) || body.at == body.end)
+            {
+                return 0;
+            }
+            if (s5)
+            {
+                return 0;
+            }
+            if (body.at - segment == 4 &&
+                methods->used < 512)
+            {
+                unsigned i = methods->used++;
+                methods->entries[i].name = segment;
+                methods->entries[i].args = *body.at & 7;
+            }
+            break;
+        }
         case 0xA0: // If
+            if (!package(&aml, &body))
+            {
+                return 0;
+            }
+            // iASL places forward declarations in If
+            // (Zero).
+            if (body.at < body.end && !*body.at++)
+            {
+                while (body.at < body.end &&
+                       *body.at == 0x15)
+                {
+                    body.at++;
+                    if (!external(&body, methods))
+                    {
+                        return 0;
+                    }
+                }
+            }
+            break;
         case 0xA1: // Else
             if (!package(&aml, &body))
                 return 0;
@@ -283,17 +461,31 @@ static int root_objects (
                 return 0;
             break;
         case 0x15: // External
-            if (!name(&aml, 0, 0) || !skip(&aml, 2))
+            if (!external(&aml, methods))
+            {
                 return 0;
+            }
             break;
         case 0x5B:
-            if (!skip_extended(&aml))
+            if (!skip_extended(&aml, methods))
                 return 0;
+            break;
+        case 0x70: // Store
+            aml.at--;
+            if (!term(&aml, methods, 12))
+            {
+                return 0;
+            }
             break;
         case 0xA3: // Noop
             break;
         default:
-            return 0;
+            aml.at--;
+            if (!invocation(&aml, methods, 12))
+            {
+                return 0;
+            }
+            break;
         }
     }
     return 1;
@@ -390,6 +582,37 @@ static int enable_acpi (
     return 0;
 }
 
+static void release_pm1 (
+    const pm1_t *a, const pm1_t *b
+)
+{
+    if (b->mmio)
+    {
+        vm_unmap((void *)b->mmio, b->bytes);
+    }
+    if (a->mmio)
+    {
+        vm_unmap((void *)a->mmio, a->bytes);
+    }
+}
+
+int acpi_s5_values (
+    const acpi_table_t *table, unsigned values[2]
+)
+{
+    if (!table || table->length < sizeof(*table))
+    {
+        return 0;
+    }
+    const uint8_t *bytes = (const void *)table;
+    aml_t aml = {bytes + sizeof(*table),
+                 bytes + table->length};
+    int found = 0;
+    methods_t methods = {0};
+    return root_objects(aml, 4, &found, values, &methods) &&
+           found;
+}
+
 const char *acpi_request_s5 (
     void
 )
@@ -407,12 +630,8 @@ const char *acpi_request_s5 (
     if (!dsdt)
         return "ACPI power-off unavailable: missing or "
                "invalid DSDT";
-    const uint8_t *image = (const void *)dsdt;
-    aml_t aml = {image + sizeof(*dsdt),
-                 image + dsdt->length};
     unsigned values[2];
-    int found = 0;
-    if (!root_objects(aml, 4, &found, values) || !found)
+    if (!acpi_s5_values(dsdt, values))
         return "ACPI power-off unavailable: unsupported "
                "_S5";
 
@@ -424,13 +643,19 @@ const char *acpi_request_s5 (
         !pm1_register(
             fadt, FADT_PM1B_CONTROL, FADT_X_PM1B_CONTROL, &b
         ))
+    {
+        release_pm1(&a, &b);
         return "ACPI power-off unavailable: invalid PM1 "
                "controls";
+    }
 
     clock_init();
     if (!enable_acpi(bytes, &a))
+    {
+        release_pm1(&a, &b);
         return "ACPI power-off unavailable: ACPI enable "
                "failed";
+    }
 
     uint32_t a_value =
         (pm1_read(&a) & ~(SLEEP_TYPE | SLEEP_ENABLE)) |
@@ -463,6 +688,7 @@ const char *acpi_request_s5 (
     uint64_t deadline = clock_ms() + 500;
     while (clock_ms() < deadline)
         __asm__ volatile("pause");
+    release_pm1(&a, &b);
     return "ACPI S5 requested but firmware left the system "
            "running";
 }

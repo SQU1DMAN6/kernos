@@ -328,28 +328,47 @@ static void print_memory (
     const char *flag
 )
 {
+    uint64_t total = pmm_total_pages() * PAGE_SIZE;
+    uint64_t free = pmm_available_pages() * PAGE_SIZE;
     if (!flag)
     {
-        kprint("Total: ");
-        kprint_uint(heap_total());
-        kprint("\nUsed: ");
-        kprint_uint(heap_used());
-        kprint("\nFree: ");
-        kprint_uint(heap_free());
+        kprint("Managed RAM bytes: ");
+        kprint_uint(total);
+        kprint("\nUsed RAM bytes: ");
+        kprint_uint(total - free);
+        kprint("\nFree RAM bytes: ");
+        kprint_uint(free);
     }
     else if (strcmp(flag, "-total"))
-        kprint_uint(heap_total());
+    {
+        kprint_uint(total);
+    }
     else if (strcmp(flag, "-used"))
-        kprint_uint(heap_used());
+    {
+        kprint_uint(total - free);
+    }
     else if (strcmp(flag, "-free"))
-        kprint_uint(heap_free());
+    {
+        kprint_uint(free);
+    }
     else if (strcmp(flag, "-frames"))
     {
         kprint("Free physical pages: ");
         kprint_uint(pmm_available_pages());
     }
+    else if (strcmp(flag, "-heap"))
+    {
+        kprint("Kernel heap bytes, total: ");
+        kprint_uint(heap_total());
+        kprint(", free: ");
+        kprint_uint(heap_free());
+    }
     else
-        kprint("Usage: memi -total|-used|-free|-frames");
+    {
+        kprint(
+            "Usage: memi -total|-used|-free|-frames|-heap"
+        );
+    }
     kprintln();
 }
 
@@ -610,7 +629,10 @@ static int run (
         return 0;
     }
     if (strcmp(cmd, "poweroff") && argc == 1)
+    {
         poweroff();
+        return 0;
+    }
     if (strcmp(cmd, "reboot") && argc == 1)
     {
         int status = sys_sync();

@@ -50,6 +50,8 @@ int vm_user_alloc (vm_space_t *space,
                    uintptr_t address,
                    unsigned flags);
 // The caller keeps ownership of the backing frame.
+int vm_user_alloc_data (vm_space_t *space,
+                        uintptr_t address);
 int vm_user_map_readonly (vm_space_t *space,
                           uintptr_t address,
                           uint64_t physical);

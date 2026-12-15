@@ -17,6 +17,30 @@ static inline int64_t proc_spawn (
                        sizeof(request));
 }
 
+static inline int64_t proc_spawn_args (
+    const char *path,
+    const char *const args[],
+    unsigned count
+)
+{
+    if (count > PROCESS_ARGUMENT_LIMIT)
+    {
+        return -1;
+    }
+    process_arguments_t request = {
+        .header = PROCESS_REQUEST(process_arguments_t),
+        .path = (uintptr_t)path,
+        .count = count};
+    for (unsigned i = 0; i < count; i++)
+    {
+        request.arguments[i] = (uintptr_t)args[i];
+    }
+    return kernos_call(USER_PROCESS_V1,
+                       PROCESS_SPAWN_ARGS,
+                       &request,
+                       sizeof(request));
+}
+
 static inline int proc_wait (
     uint64_t pid, user_exit_t *result
 )

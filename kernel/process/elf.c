@@ -448,3 +448,10 @@ int64_t elf_spawn (
     char *args[] = {(char *)path};
     return launch(path, 1, args, 0);
 }
+
+int64_t elf_spawn_args (
+    const char *path, int argc, char *const argv[]
+)
+{
+    return launch(path, argc, argv, 0);
+}

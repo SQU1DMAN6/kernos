@@ -17,7 +17,8 @@ enum
     PROCESS_ROUTE_INPUT = 6,
     PROCESS_FORWARD_EVENT = 7,
     PROCESS_TERMINATE = 8,
-    PROCESS_IDLE = 9
+    PROCESS_IDLE = 9,
+    PROCESS_SPAWN_ARGS = 10
 };
 
 typedef struct
@@ -51,6 +52,19 @@ typedef struct
     user_request_header_t header;
     uint64_t path;
 } process_spawn_request_t;
+
+#define PROCESS_ARGUMENT_LIMIT 8
+
+typedef struct
+{
+    user_request_header_t header;
+    uint64_t path;
+    uint32_t count, reserved;
+    uint64_t arguments[PROCESS_ARGUMENT_LIMIT];
+} process_arguments_t;
+
+_Static_assert(sizeof(process_arguments_t) == 88,
+               "Spawn arguments request");
 
 typedef struct
 {

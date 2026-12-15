@@ -6,6 +6,7 @@ GRUB_DIR := $(BOOT_DIR)/grub
 GRUB_MKRESCUE := $(shell command -v grub-mkrescue 2>/dev/null || command -v grub2-mkrescue 2>/dev/null)
 CC = clang
 HOSTCC ?= cc
+QEMU_MEMORY ?= 256M
 CFLAGS = -Ikernel/include -m64 -ffreestanding -fno-pie -fno-stack-protector \
 	-mno-red-zone -mgeneral-regs-only -fno-asynchronous-unwind-tables -O2 -Wall -Wextra
 
@@ -48,21 +49,21 @@ clangd-check: compile_commands.json
 	done
 
 run: iso
-	qemu-system-x86_64 -cpu max -m 64M -accel tcg -machine q35 \
+	qemu-system-x86_64 -cpu max -m $(QEMU_MEMORY) -accel tcg -machine q35 \
 		-cdrom $(KERNEL).iso -display sdl -serial stdio
 
 test-disk:
 	python3 tests/storage_image.py $(BUILD)
 
 run-storage: iso test-disk
-	qemu-system-x86_64 -cpu max -m 64M -accel tcg -machine q35 \
+	qemu-system-x86_64 -cpu max -m $(QEMU_MEMORY) -accel tcg -machine q35 \
 		-cdrom $(KERNEL).iso -display sdl -serial stdio -boot order=d \
 		-drive if=none,id=kernos_disk,file=$(BUILD)/kernos-test-disk.img,format=raw \
 		-device ich9-ahci,id=ahci -device ide-hd,drive=kernos_disk,bus=ahci.0
 
 run-nvme: iso
 	python3 tests/storage_image.py $(BUILD)/nvme
-	qemu-system-x86_64 -cpu max -m 64M -accel tcg -machine q35 \
+	qemu-system-x86_64 -cpu max -m $(QEMU_MEMORY) -accel tcg -machine q35 \
 		-cdrom $(KERNEL).iso -display sdl -serial stdio -boot order=d \
 		-drive if=none,id=kernos_disk,file=$(BUILD)/nvme/kernos-test-disk.img,format=raw \
 		-device nvme,drive=kernos_disk,serial=KERNOS07
@@ -168,3 +169,10 @@ test-elitebook-pci:
 	mkdir -p $(BUILD)
 	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -fsanitize=undefined tools/test_elitebook_pci.c kernel/drivers/elitebook_touchpad.c kernel/drivers/pci_bar.c kernel/arch/x86_64/elitebook_gpio.c -o $(BUILD)/test-elitebook-pci
 	$(BUILD)/test-elitebook-pci doc/archftrhardware/dsdt.dat
+
+.PHONY: test-acpi-s5
+test-acpi-s5:
+	mkdir -p $(BUILD)
+	$(HOSTCC) -std=c11 -ffreestanding -ffunction-sections -Wall -Wextra -Werror -Dstrncmp=kernos_strncmp -c kernel/arch/x86_64/acpi_sleep.c -o $(BUILD)/acpi-s5-test.o
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -Wl,--gc-sections tools/test_acpi_s5.c $(BUILD)/acpi-s5-test.o -o $(BUILD)/test-acpi-s5
+	$(BUILD)/test-acpi-s5 doc/archftrhardware/dsdt.dat

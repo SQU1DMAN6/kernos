@@ -24,7 +24,7 @@ FIXTURE = "RAM:/apps/tests/scallop-fixture.elf"
 
 
 def open_desktop(vm, fixture=False):
-    vm.command("scallop" + (" " + FIXTURE if fixture else ""))
+    vm.command("scallop --no-wallpaper" + (" " + FIXTURE if fixture else ""))
     colour(vm, 2, 2, PANEL)
     colour(vm, 20, 240, BG)
 

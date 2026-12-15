@@ -9,6 +9,7 @@
 #include "../include/string.h"
 #include "../include/terminal.h"
 #include "../include/timer.h"
+#include "../include/user_memory.h"
 #include "io.h"
 #include "surface.h"
 #include "surface_session.h"
@@ -17,6 +18,8 @@
 #define PROCESS_INPUT_SIZE 128
 #define PROCESS_EVENT_SIZE 64
 #define PROCESS_LIMIT 16
+#define USER_ALLOCATIONS 64
+#define USER_HEAP_BASE (VM_USER_BASE + (1ULL << 30))
 #define CR0_TASK_SWITCHED (1UL << 3)
 
 typedef enum
@@ -45,6 +48,11 @@ typedef struct
     unsigned event_head, event_tail;
     int reset_input;
     uint64_t idle_until;
+    struct
+    {
+        uintptr_t address;
+        size_t pages;
+    } allocations[USER_ALLOCATIONS];
 } process_t;
 
 static process_t processes[PROCESS_LIMIT];
@@ -663,6 +671,150 @@ static int64_t wait_child (
     return status;
 }
 
+static int64_t spawn_arguments (
+    const process_arguments_t *request
+)
+{
+    if (request->reserved ||
+        request->count > PROCESS_ARGUMENT_LIMIT)
+    {
+        return K_INVALID;
+    }
+    char strings[PROCESS_ARGUMENT_LIMIT + 1][FS_MAX_PATH];
+    char *args[PROCESS_ARGUMENT_LIMIT + 1];
+    int status = user_copy_path(&current->space,
+                                request->path,
+                                strings[0]);
+    for (unsigned i = 0; !status && i < request->count; i++)
+    {
+        status = user_copy_path(&current->space,
+                                request->arguments[i],
+                                strings[i + 1]);
+    }
+    if (status < 0)
+    {
+        return status;
+    }
+    for (unsigned i = 0; i <= request->count; i++)
+    {
+        args[i] = strings[i];
+    }
+    return elf_spawn_args(args[0],
+                          request->count + 1,
+                          args);
+}
+
+static int64_t memory_call (
+    interrupt_frame_t *frame
+)
+{
+    user_memory_request_t request;
+    int status = user_request(&current->space,
+                              frame->rsi,
+                              frame->rdx,
+                              &request,
+                              sizeof(request),
+                              USER_MEMORY_VERSION,
+                              0);
+    if (status < 0)
+    {
+        return status;
+    }
+    if (frame->rdi == USER_MEMORY_FREE)
+    {
+        for (unsigned i = 0; i < USER_ALLOCATIONS; i++)
+        {
+            if (current->allocations[i].pages &&
+                current->allocations[i].address ==
+                    request.value)
+            {
+                size_t pages =
+                    current->allocations[i].pages;
+                while (pages)
+                {
+                    vm_user_unmap(&current->space,
+                                  request.value +
+                                      --pages * PAGE_SIZE);
+                }
+                current->allocations[i].pages = 0;
+                return 0;
+            }
+        }
+        return K_INVALID;
+    }
+    if (frame->rdi != USER_MEMORY_ALLOCATE ||
+        !request.value || request.value > USER_MEMORY_LIMIT)
+    {
+        return K_INVALID;
+    }
+    size_t pages = (request.value - 1) / PAGE_SIZE + 1;
+    if (pmm_available_pages() < pages + pages / 512 + 2048)
+    {
+        return K_NOMEM;
+    }
+    unsigned slot = USER_ALLOCATIONS;
+    for (unsigned i = 0; i < USER_ALLOCATIONS; i++)
+    {
+        if (!current->allocations[i].pages)
+        {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == USER_ALLOCATIONS)
+    {
+        return K_NOSPACE;
+    }
+    uintptr_t at = USER_HEAP_BASE;
+    uintptr_t span = pages * PAGE_SIZE;
+    const uintptr_t end =
+        USER_HEAP_BASE + USER_MEMORY_LIMIT;
+    while (at <= end - span)
+    {
+        uintptr_t next = at;
+        for (unsigned i = 0; i < USER_ALLOCATIONS; i++)
+        {
+            uintptr_t first =
+                current->allocations[i].address;
+            size_t bytes =
+                current->allocations[i].pages * PAGE_SIZE;
+            if (bytes && first < at + span &&
+                at < first + bytes && first + bytes > next)
+            {
+                next = first + bytes;
+            }
+        }
+        if (next == at)
+        {
+            break;
+        }
+        at = next;
+    }
+    if (at > end - span)
+    {
+        return K_NOMEM;
+    }
+    size_t mapped = 0;
+    while (mapped < pages &&
+           vm_user_alloc_data(&current->space,
+                              at + mapped * PAGE_SIZE))
+    {
+        mapped++;
+    }
+    if (mapped != pages)
+    {
+        while (mapped)
+        {
+            vm_user_unmap(&current->space,
+                          at + --mapped * PAGE_SIZE);
+        }
+        return K_NOMEM;
+    }
+    current->allocations[slot].address = at;
+    current->allocations[slot].pages = pages;
+    return at;
+}
+
 static int64_t process_v1_call (
     interrupt_frame_t *frame
 )
@@ -671,6 +823,7 @@ static int64_t process_v1_call (
     {
         user_request_header_t header;
         process_spawn_request_t spawn;
+        process_arguments_t arguments;
         process_wait_request_t wait;
         process_event_request_t event;
         process_focus_request_t focus;
@@ -681,6 +834,9 @@ static int64_t process_v1_call (
     {
     case PROCESS_SPAWN:
         expected = sizeof(request.spawn);
+        break;
+    case PROCESS_SPAWN_ARGS:
+        expected = sizeof(request.arguments);
         break;
     case PROCESS_WAIT:
         expected = sizeof(request.wait);
@@ -720,6 +876,8 @@ static int64_t process_v1_call (
     {
     case PROCESS_SPAWN:
         return spawn(request.spawn.path);
+    case PROCESS_SPAWN_ARGS:
+        return spawn_arguments(&request.arguments);
     case PROCESS_WAIT:
         status = collect_child(request.wait.pid,
                                &request.wait.result);
@@ -825,6 +983,9 @@ int process_interrupt (
                                       frame->rdi,
                                       frame->rsi,
                                       frame->rdx);
+            return 1;
+        case USER_MEMORY_V1:
+            frame->rax = memory_call(frame);
             return 1;
         case USER_PROCESS_V1:
             frame->rax = process_v1_call(frame);

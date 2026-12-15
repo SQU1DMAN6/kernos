@@ -20,3 +20,5 @@
 "system/bin/InputPad.elf" = ["user/scallop/client.c", "user/lib/graphics.c", "kernel/lib/string.c"]
 "system/bin/Palette.elf" = ["user/scallop/client.c", "user/lib/graphics.c", "kernel/lib/string.c"]
 "apps/tests/scallop-fixture.elf" = ["user/scallop/client.c", "user/lib/graphics.c", "kernel/lib/string.c"]
+
+"scallop/wallpaper.elf" = ["user/apps/wallpaper.c", "user/lib/image.c", "user/lib/graphics.c", "kernel/lib/string.c"]

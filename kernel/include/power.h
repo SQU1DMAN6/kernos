@@ -2,6 +2,6 @@
 #define POWER_H
 
 void reboot (void);
-_Noreturn void poweroff (void);
+void poweroff (void);
 
 #endif

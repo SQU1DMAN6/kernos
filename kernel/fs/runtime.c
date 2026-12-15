@@ -1,6 +1,9 @@
 #include "../include/runtime.h"
 #include "../include/memory.h"
+#include "../include/paging.h"
+#include "../include/pmm.h"
 #include "../include/ramfs.h"
+#include "../include/serial.h"
 #include "../include/status.h"
 #include "../include/string.h"
 #include "../include/vfs.h"
@@ -29,7 +32,7 @@ typedef struct
     fs_type_t type;
 } archive_entry_t;
 
-static const boot_module_t *find_runtime (
+const boot_module_t *runtime_module (
     const boot_info_t *boot
 )
 {
@@ -294,6 +297,7 @@ static int walk_archive (
     const uint8_t *archive,
     size_t size,
     size_t budget,
+    uint64_t pages,
     int copy
 )
 {
@@ -323,14 +327,17 @@ static int walk_archive (
         }
 
         size_t node_cost = ramfs_node_cost();
-        size_t data_cost = heap_allocation_cost(entry.size);
+        size_t data_cost = ramfs_data_cost(entry.size);
+        uint64_t data_pages =
+            (entry.size + PAGE_SIZE - 1) / PAGE_SIZE;
         if ((entry.size && !data_cost) ||
-            budget < node_cost ||
+            data_pages > pages || budget < node_cost ||
             budget - node_cost < data_cost)
         {
             return K_NOMEM;
         }
         budget -= node_cost + data_cost;
+        pages -= data_pages;
         if (copy)
         {
             int status =
@@ -349,7 +356,7 @@ int runtime_import (
     const boot_info_t *boot
 )
 {
-    const boot_module_t *module = find_runtime(boot);
+    const boot_module_t *module = runtime_module(boot);
     if (!module)
     {
         return K_NOENT;
@@ -373,14 +380,28 @@ int runtime_import (
     const uint8_t *archive =
         (const void *)(uintptr_t)module->start;
     size_t size = module->end - module->start;
-    int status = walk_archive(archive, size, budget, 0);
+    uint64_t pages = pmm_available_pages();
+    pages = pages > 32 ? pages - 32 : 0;
+    int status =
+        walk_archive(archive, size, budget, pages, 0);
     if (!status)
     {
-        status = walk_archive(archive, size, budget, 1);
+        status =
+            walk_archive(archive, size, budget, pages, 1);
         if (status < 0)
         {
             ramfs_discard_boot_files();
         }
+    }
+    if (!status)
+    {
+        uint64_t reclaimed =
+            pmm_release_runtime_module(module);
+        serial_write_string(
+            "[ RUNTIME ] Boot module pages released "
+        );
+        serial_write_hex64(reclaimed);
+        serial_write_char('\n');
     }
     return status;
 }

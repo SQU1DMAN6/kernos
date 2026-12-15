@@ -23,6 +23,8 @@ const acpi_table_t *acpi_dsdt (const acpi_table_t *fadt);
 int acpi_has_legacy_keyboard (void);
 // Issues S5 and returns only if firmware leaves the CPU
 // running.
+int acpi_s5_values (const acpi_table_t *table,
+                    unsigned values[2]);
 const char *acpi_request_s5 (void);
 
 #endif

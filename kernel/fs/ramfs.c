@@ -1,5 +1,7 @@
 #include "../include/ramfs.h"
 #include "../include/memory.h"
+#include "../include/paging.h"
+#include "../include/pmm.h"
 #include "../include/status.h"
 #include "../include/string.h"
 #include "../include/vfs.h"
@@ -7,8 +9,8 @@
 typedef struct node
 {
     fs_info_t info;
-    uint8_t *data;
-    size_t capacity;
+    uint64_t *frames;
+    size_t pages, capacity;
     struct node *parent, *children, *next;
 } node_t;
 
@@ -129,6 +131,148 @@ static void unlink_node (
     *link = n->next;
 }
 
+static void release_data (
+    node_t *n
+)
+{
+    while (n->pages)
+    {
+        pmm_free(n->frames[--n->pages], 1);
+    }
+    kfree(n->frames);
+    n->frames = 0;
+    n->capacity = n->info.size = 0;
+}
+
+static size_t frame_capacity (
+    size_t pages
+)
+{
+    size_t capacity = 1;
+    while (capacity < pages)
+    {
+        capacity *= 2;
+    }
+    return capacity;
+}
+
+size_t ramfs_data_cost (
+    size_t bytes
+)
+{
+    return bytes ? heap_allocation_cost(
+                       frame_capacity(
+                           (bytes - 1) / PAGE_SIZE + 1
+                       ) *
+                       sizeof(uint64_t)
+                   )
+                 : 0;
+}
+
+static int reserve_data (
+    node_t *n, size_t pages
+)
+{
+    if (pages <= n->pages)
+    {
+        return 0;
+    }
+    if (pmm_available_pages() < pages - n->pages + 32)
+    {
+        return K_NOMEM;
+    }
+    uint64_t *frames = n->frames;
+    size_t capacity = n->capacity;
+    if (pages > capacity)
+    {
+        capacity = frame_capacity(pages);
+        frames = kmalloc(capacity * sizeof(*frames));
+        if (!frames)
+        {
+            return K_NOMEM;
+        }
+        if (n->pages)
+        {
+            memcpy(frames,
+                   n->frames,
+                   n->pages * sizeof(*frames));
+        }
+    }
+    size_t i = n->pages;
+    while (i < pages)
+    {
+        uint64_t frame =
+            pmm_alloc(1, physical_address_limit());
+        if (!frame)
+        {
+            while (i > n->pages)
+            {
+                pmm_free(frames[--i], 1);
+            }
+            if (frames != n->frames)
+            {
+                kfree(frames);
+            }
+            return K_NOMEM;
+        }
+        frames[i++] = frame;
+    }
+    if (frames != n->frames)
+    {
+        kfree(n->frames);
+    }
+    n->frames = frames;
+    n->pages = pages;
+    n->capacity = capacity;
+    return 0;
+}
+
+static int transfer (
+    node_t *n,
+    size_t offset,
+    void *buf,
+    size_t size,
+    int write
+)
+{
+    uint8_t *bytes = buf;
+    while (size)
+    {
+        size_t start = offset % PAGE_SIZE;
+        size_t chunk = PAGE_SIZE - start;
+        if (chunk > size)
+        {
+            chunk = size;
+        }
+        uint64_t physical = n->frames[offset / PAGE_SIZE];
+        int high = physical >= BOOT_IDENTITY_LIMIT;
+        uint8_t *page = high ? vm_map_physical(physical,
+                                               PAGE_SIZE,
+                                               VM_RAM)
+                             : (void *)(uintptr_t)physical;
+        if (!page)
+        {
+            return K_NOMEM;
+        }
+        if (write)
+        {
+            memcpy(page + start, bytes, chunk);
+        }
+        else
+        {
+            memcpy(bytes, page + start, chunk);
+        }
+        if (high)
+        {
+            vm_unmap(page, PAGE_SIZE);
+        }
+        bytes += chunk;
+        offset += chunk;
+        size -= chunk;
+    }
+    return 0;
+}
+
 static int ram_remove (
     void *ctx, const char *path, fs_type_t type
 )
@@ -143,7 +287,7 @@ static int ram_remove (
     if (n->children)
         return K_NOTEMPTY;
     unlink_node(n);
-    kfree(n->data);
+    release_data(n);
     kfree(n);
     return 0;
 }
@@ -184,9 +328,7 @@ static int ram_truncate (
     int status = lookup(path, &n);
     if (status < 0)
         return status;
-    kfree(n->data);
-    n->data = 0;
-    n->capacity = n->info.size = 0;
+    release_data(n);
     return 0;
 }
 
@@ -209,8 +351,8 @@ static int64_t ram_read (
         return 0;
     if (size > n->info.size - offset)
         size = n->info.size - offset;
-    memcpy(buf, n->data + offset, size);
-    return size;
+    status = transfer(n, offset, buf, size, 0);
+    return status < 0 ? status : (int64_t)size;
 }
 
 static int64_t ram_write (
@@ -231,18 +373,44 @@ static int64_t ram_write (
     if (!size)
         return 0;
     size_t end = offset + size;
-    if (end > n->capacity)
+    size_t previous = n->pages;
+    status = reserve_data(n, (end - 1) / PAGE_SIZE + 1);
+    if (!status)
     {
-        uint8_t *data = kmalloc(end);
-        if (!data)
-            return K_NOMEM;
-        if (n->info.size)
-            memcpy(data, n->data, n->info.size);
-        kfree(n->data);
-        n->data = data;
-        n->capacity = end;
+        // Prepare the high-frame scratch mapping before
+        // updating any file contents.
+        for (size_t i = offset / PAGE_SIZE; i < n->pages;
+             i++)
+        {
+            if (n->frames[i] >= BOOT_IDENTITY_LIMIT)
+            {
+                void *page = vm_map_physical(n->frames[i],
+                                             PAGE_SIZE,
+                                             VM_RAM);
+                if (!page)
+                {
+                    status = K_NOMEM;
+                }
+                else
+                {
+                    vm_unmap(page, PAGE_SIZE);
+                }
+                break;
+            }
+        }
     }
-    memcpy(n->data + offset, buf, size);
+    if (!status)
+    {
+        status = transfer(n, offset, (void *)buf, size, 1);
+    }
+    if (status < 0)
+    {
+        while (n->pages > previous)
+        {
+            pmm_free(n->frames[--n->pages], 1);
+        }
+        return status;
+    }
     if (end > n->info.size)
         n->info.size = end;
     return size;
@@ -280,7 +448,7 @@ static void discard_nodes (
     {
         node_t *next = node->next;
         discard_nodes(node->children);
-        kfree(node->data);
+        release_data(node);
         kfree(node);
         node = next;
     }

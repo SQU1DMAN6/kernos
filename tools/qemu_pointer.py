@@ -307,7 +307,8 @@ def absent_keyboard(output):
         scratch = Path(directory)
         runtime = extract_iso(ROOT / "kernos.iso", "/boot/runtime.tar", scratch / "runtime.tar")
         iso = staged_iso(scratch, ROOT / "iso/boot/kernos",
-                         lambda cfg: cfg.replace("set default=0", "set default=2"),
+                         lambda cfg: cfg.replace(
+                             "kernos runtime", "kernos runtime input-diag no-touchpad", 1),
                          runtime=runtime)
         with RecordedVM(output, iso, efi=True, memory="256M",
                         machine="q35,pic=off,pit=off,i8042=off",

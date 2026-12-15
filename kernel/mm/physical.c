@@ -1,5 +1,6 @@
 #include "../include/paging.h"
 #include "../include/pmm.h"
+#include "../include/runtime.h"
 
 #define MAX_RANGES 256
 #define AVAILABLE 1
@@ -36,6 +37,8 @@ static range_list_t available;
 static range_list_t managed;
 static uint8_t *allocated;
 static uint64_t free_pages, managed_pages;
+static const boot_module_t *runtime;
+static range_t runtime_pages;
 
 static int page_allocated (
     uint64_t index
@@ -244,6 +247,18 @@ int pmm_init (
         return 0;
     }
 
+    runtime = runtime_module(boot);
+    if (runtime)
+    {
+        runtime_pages.start =
+            ((uint64_t)runtime->start + PAGE_SIZE - 1) &
+            ~(PAGE_SIZE - 1);
+        runtime_pages.end = runtime->end & ~(PAGE_SIZE - 1);
+        if (runtime_pages.start >= runtime_pages.end)
+        {
+            runtime_pages = (range_t){0};
+        }
+    }
     for (const mb_tag_t *tag = boot_next(boot, 0); tag;
          tag = boot_next(boot, tag))
     {
@@ -253,10 +268,45 @@ int pmm_init (
         }
         const boot_module_t *module = (const void *)tag;
         if (tag->size < sizeof(*module) ||
-            module->end < module->start ||
-            !reserve(module->start, module->end))
+            module->end < module->start)
         {
             return 0;
+        }
+        if (module == runtime && runtime_pages.end)
+        {
+            if (!reserve(module->start,
+                         runtime_pages.start) ||
+                !reserve(runtime_pages.end, module->end))
+            {
+                return 0;
+            }
+        }
+        else if (!reserve(module->start, module->end))
+        {
+            return 0;
+        }
+    }
+    if (runtime_pages.end)
+    {
+        int contained = 0;
+        for (size_t i = 0; i < available.count; i++)
+        {
+            range_t range = available.ranges[i];
+            if (range.start <= runtime_pages.start &&
+                range.end >= runtime_pages.end)
+            {
+                contained = 1;
+                break;
+            }
+        }
+        if (!contained)
+        {
+            if (!reserve(runtime_pages.start,
+                         runtime_pages.end))
+            {
+                return 0;
+            }
+            runtime_pages = (range_t){0};
         }
     }
     // Keep compact allocation bits for managed RAM only.
@@ -276,6 +326,13 @@ int pmm_init (
         uint64_t end = range.end < BOOT_IDENTITY_LIMIT
                            ? range.end
                            : BOOT_IDENTITY_LIMIT;
+        if (runtime_pages.end &&
+            range.start < runtime_pages.end &&
+            end > runtime_pages.start &&
+            range.start + bitmap_size > runtime_pages.start)
+        {
+            range.start = runtime_pages.end;
+        }
         if (end <= range.start ||
             end - range.start < bitmap_size)
         {
@@ -294,6 +351,31 @@ int pmm_init (
         managed = available;
         managed_pages = pages - bitmap_size / PAGE_SIZE;
         free_pages = managed_pages;
+        if (runtime_pages.end)
+        {
+            uint64_t index = 0;
+            for (size_t j = 0; j < managed.count; j++)
+            {
+                range_t owner = managed.ranges[j];
+                if (owner.start <= runtime_pages.start &&
+                    runtime_pages.end <= owner.end)
+                {
+                    size_t count = (runtime_pages.end -
+                                    runtime_pages.start) /
+                                   PAGE_SIZE;
+                    set_allocated(index +
+                                      (runtime_pages.start -
+                                       owner.start) /
+                                          PAGE_SIZE,
+                                  count,
+                                  1);
+                    free_pages -= count;
+                    break;
+                }
+                index +=
+                    (owner.end - owner.start) / PAGE_SIZE;
+            }
+        }
         return free_pages != 0;
     }
     return 0;
@@ -389,4 +471,30 @@ uint64_t pmm_available_pages (
 )
 {
     return free_pages;
+}
+
+uint64_t pmm_total_pages (
+    void
+)
+{
+    return managed_pages;
+}
+
+uint64_t pmm_release_runtime_module (
+    const boot_module_t *module
+)
+{
+    if (module != runtime || !runtime_pages.end)
+    {
+        return 0;
+    }
+    size_t count =
+        (runtime_pages.end - runtime_pages.start) /
+        PAGE_SIZE;
+    if (!pmm_free(runtime_pages.start, count))
+    {
+        return 0;
+    }
+    runtime_pages = (range_t){0};
+    return count;
 }

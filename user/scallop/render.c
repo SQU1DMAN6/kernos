@@ -289,7 +289,25 @@ int paint (
     {
         return 0;
     }
-    fill(d, d->dirty, BACKGROUND);
+    rect_t background = d->dirty;
+    uint32_t pitch = d->canvas.width * sizeof(uint32_t);
+    uint32_t *destination =
+        d->canvas.pixels +
+        (size_t)background.y * d->canvas.width +
+        background.x;
+    if (!d->wallpaper_view ||
+        gfx_view_read(d->wallpaper_view,
+                      (gfx_rect_t){background.x,
+                                   background.y,
+                                   background.w,
+                                   background.h},
+                      destination,
+                      (uint64_t)(background.h - 1) * pitch +
+                          background.w * sizeof(uint32_t),
+                      pitch))
+    {
+        fill(d, background, BACKGROUND);
+    }
     for (unsigned i = 0; i < d->used; i++)
     {
         window_t *w = &d->windows[i];

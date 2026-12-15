@@ -25,20 +25,18 @@ void reboot (
         __asm__ volatile("hlt");
 }
 
-_Noreturn void poweroff (
+void poweroff (
     void
 )
 {
     int status = sys_sync();
-    interrupts_save();
+    uint64_t flags = interrupts_save();
     const char *message =
         status < 0 ? sys_error(status) : acpi_request_s5();
+    interrupts_restore(flags);
     kprint(message);
-    kprint("\nCPU halted.\n");
-    render_terminal();
+    kprintln();
     serial_write_string("[ POWER ] ");
     serial_write_string(message);
-    serial_write_string("\n[ POWER ] CPU halted\n");
-    for (;;)
-        __asm__ volatile("cli; hlt" ::: "memory");
+    serial_write_char('\n');
 }

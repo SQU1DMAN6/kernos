@@ -509,8 +509,11 @@ static uint64_t *prepare_user_leaf (
     return *entry ? 0 : entry;
 }
 
-int vm_user_alloc (
-    vm_space_t *space, uintptr_t address, unsigned flags
+static int allocate_user_page (
+    vm_space_t *space,
+    uintptr_t address,
+    unsigned flags,
+    uint64_t limit
 )
 {
     uint64_t *entry =
@@ -519,7 +522,7 @@ int vm_user_alloc (
     {
         return 0;
     }
-    uint64_t physical = pmm_alloc(1, BOOT_IDENTITY_LIMIT);
+    uint64_t physical = pmm_alloc(1, limit);
     if (!physical)
     {
         prune_user_tables(space, address);
@@ -527,13 +530,46 @@ int vm_user_alloc (
         return 0;
     }
     uint64_t *page = (void *)(uintptr_t)physical;
+    if (physical >= BOOT_IDENTITY_LIMIT)
+    {
+        page = vm_map_physical(physical, PAGE_SIZE, VM_RAM);
+        if (!page)
+        {
+            pmm_free(physical, 1);
+            prune_user_tables(space, address);
+            return 0;
+        }
+    }
     for (unsigned i = 0; i < PAGE_SIZE / sizeof(*page); i++)
     {
         page[i] = 0;
     }
+    if (physical >= BOOT_IDENTITY_LIMIT)
+    {
+        vm_unmap(page, PAGE_SIZE);
+    }
     *entry = physical | user_flags(flags);
     refresh_user_page(space, address);
     return 1;
+}
+
+int vm_user_alloc (
+    vm_space_t *space, uintptr_t address, unsigned flags
+)
+{
+    return allocate_user_page(
+        space, address, flags, BOOT_IDENTITY_LIMIT
+    );
+}
+
+int vm_user_alloc_data (
+    vm_space_t *space, uintptr_t address
+)
+{
+    return allocate_user_page(space,
+                              address,
+                              VM_USER_WRITE,
+                              physical_address_limit());
 }
 
 int vm_user_map_readonly (

@@ -74,12 +74,11 @@ int user_copy_path (
 {
     for (size_t used = 0; used < FS_MAX_PATH;)
     {
-        const char *page =
-            vm_user_translate(space, address + used, 0);
-        if (!page)
+        if (!vm_user_translate(space, address + used, 0))
         {
             return K_RANGE;
         }
+        const char *page = (const char *)(address + used);
         size_t limit = PAGE_SIZE -
                        ((address + used) & (PAGE_SIZE - 1));
         for (size_t i = 0; i < limit && used < FS_MAX_PATH;

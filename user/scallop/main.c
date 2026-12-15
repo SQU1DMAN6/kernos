@@ -141,6 +141,7 @@ void surface_changes (
 {
     gfx_info_request_t fresh[WINDOW_LIMIT];
     unsigned count = 0;
+    int wallpaper_seen = 0;
     for (unsigned i = 0; i < d->used; i++)
     {
         window_t *w = &d->windows[i];
@@ -153,6 +154,22 @@ void surface_changes (
         gfx_info_request_t info;
         if (gfx_info(handle, &info))
         {
+            continue;
+        }
+        if (info.owner_pid == d->wallpaper_pid)
+        {
+            if (info.width == d->canvas.width &&
+                info.height == d->canvas.height)
+            {
+                wallpaper_seen = 1;
+                if (d->wallpaper_view != info.handle ||
+                    d->wallpaper_revision != info.revision)
+                {
+                    d->wallpaper_view = info.handle;
+                    d->wallpaper_revision = info.revision;
+                    redraw(d);
+                }
+            }
             continue;
         }
         fresh[count++] = info;
@@ -169,6 +186,11 @@ void surface_changes (
                 }
             }
         }
+    }
+    if (!wallpaper_seen && d->wallpaper_view)
+    {
+        d->wallpaper_view = 0;
+        redraw(d);
     }
     for (unsigned i = 0; i < count; i++)
     {
@@ -373,6 +395,12 @@ static void collect (
     desktop_t *d
 )
 {
+    user_exit_t wallpaper_result;
+    if (d->wallpaper_pid &&
+        !proc_wait(d->wallpaper_pid, &wallpaper_result))
+    {
+        d->wallpaper_pid = 0;
+    }
     for (unsigned i = 0; i < WINDOW_LIMIT; i++)
     {
         child_t *c = &d->children[i];
@@ -838,7 +866,24 @@ int main (
 )
 {
     desktop_t *d = &desktop;
-    d->terminal = argc > 1 ? argv[1] : 0;
+    const char *config = "RAM:/scallop/wallpaper.conf";
+    int wallpaper = 1;
+    for (int i = 1; i < argc; i++)
+    {
+        if (strcmp(argv[i], "--no-wallpaper"))
+        {
+            wallpaper = 0;
+        }
+        else if (strcmp(argv[i], "--config") &&
+                 i + 1 < argc)
+        {
+            config = argv[++i];
+        }
+        else
+        {
+            d->terminal = argv[i];
+        }
+    }
     gfx_display_t mode;
     if (gfx_display_info(&mode) || mode.width < 360 ||
         mode.height < 220 ||
@@ -856,6 +901,17 @@ int main (
     {
         print("Scallop could not acquire the display\n");
         return 2;
+    }
+    if (wallpaper)
+    {
+        const char *arguments[] = {config};
+        int64_t worker = proc_spawn_args(
+            "RAM:/scallop/wallpaper.elf", arguments, 1
+        );
+        if (worker > 0)
+        {
+            d->wallpaper_pid = worker;
+        }
     }
     while (!d->quitting)
     {
