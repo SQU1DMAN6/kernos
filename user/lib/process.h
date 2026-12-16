@@ -17,6 +17,37 @@ static inline int64_t proc_spawn (
                        sizeof(request));
 }
 
+static inline int64_t proc_spawn_context (
+    const char *path,
+    const char *const args[],
+    unsigned count,
+    const char *directory
+)
+{
+    if (count > PROCESS_ARGUMENT_LIMIT)
+    {
+        return -1;
+    }
+    process_context_t request = {
+        .spawn =
+            {
+                .header =
+                    PROCESS_REQUEST(process_context_t),
+                .path = (uintptr_t)path,
+                .count = count,
+            },
+        .directory = (uintptr_t)directory,
+    };
+    for (unsigned i = 0; i < count; i++)
+    {
+        request.spawn.arguments[i] = (uintptr_t)args[i];
+    }
+    return kernos_call(USER_PROCESS_V1,
+                       PROCESS_SPAWN_CONTEXT,
+                       &request,
+                       sizeof(request));
+}
+
 static inline int64_t proc_spawn_args (
     const char *path,
     const char *const args[],
@@ -30,7 +61,8 @@ static inline int64_t proc_spawn_args (
     process_arguments_t request = {
         .header = PROCESS_REQUEST(process_arguments_t),
         .path = (uintptr_t)path,
-        .count = count};
+        .count = count,
+    };
     for (unsigned i = 0; i < count; i++)
     {
         request.arguments[i] = (uintptr_t)args[i];
@@ -57,6 +89,35 @@ static inline int proc_wait (
         *result = request.result;
     }
     return status;
+}
+
+static inline int proc_terminate (
+    uint64_t pid
+)
+{
+    const process_focus_request_t request = {
+        .header = PROCESS_REQUEST(process_focus_request_t),
+        .pid = pid,
+    };
+    return kernos_call(USER_PROCESS_V1,
+                       PROCESS_TERMINATE,
+                       &request,
+                       sizeof(request));
+}
+
+static inline int64_t proc_clipboard (
+    unsigned operation, const void *text, size_t size
+)
+{
+    const process_clipboard_t request = {
+        .header = PROCESS_REQUEST(process_clipboard_t),
+        .address = (uintptr_t)text,
+        .size = size,
+    };
+    return kernos_call(USER_PROCESS_V1,
+                       operation,
+                       &request,
+                       sizeof(request));
 }
 
 static inline int proc_yield (

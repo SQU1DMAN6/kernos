@@ -42,5 +42,11 @@ int boot_acpi_nvs_contains (const boot_info_t *info,
                             size_t length);
 int boot_has_option (const boot_info_t *info,
                      const char *option);
+// Returns 1 for a unique assignment, 0 if absent, or -1
+// for an empty, repeated or oversized value.
+int boot_option_value (const boot_info_t *info,
+                       const char *key,
+                       char *value,
+                       size_t capacity);
 
 #endif

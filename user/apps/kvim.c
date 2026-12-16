@@ -3,6 +3,7 @@
 #include "../../kernel/include/user_services.h"
 #include "../../kernel/include/word_edit.h"
 #include "../kernos.h"
+#include "../lib/tty.h"
 
 #define EDITOR_LIMIT (128 * 1024)
 #define ESCAPE 27
@@ -776,6 +777,7 @@ int main (
     }
     if (!status)
     {
+        tty_control(TTY_ENABLE_RESIZE, 0, 0, 0);
         status =
             kernos_call(USER_TERMINAL_ALTERNATE, 1, 0, 0);
     }
@@ -800,7 +802,23 @@ int main (
         do
         {
             e->message[0] = 0;
-            if (e->mode == COMMAND)
+            if (key == TERM_KEY_RESIZE)
+            {
+                if (!kernos_call(USER_TERMINAL_STATE,
+                                 (uintptr_t)&state,
+                                 0,
+                                 0) &&
+                    state.columns >= 12 &&
+                    state.rows >= 4 &&
+                    state.columns <=
+                        TERMINAL_COLUMNS_LIMIT &&
+                    state.rows <= TERMINAL_ROWS_LIMIT)
+                {
+                    e->columns = state.columns;
+                    e->rows = state.rows;
+                }
+            }
+            else if (e->mode == COMMAND)
             {
                 if (command_key(e, key))
                 {

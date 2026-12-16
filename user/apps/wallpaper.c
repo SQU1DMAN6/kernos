@@ -1,11 +1,12 @@
 #include "../../kernel/include/string.h"
 #include "../../kernel/include/user_services.h"
+#include "../lib/config.h"
 #include "../lib/graphics.h"
 #include "../lib/image.h"
+#include "../lib/preferences.h"
 #include "../lib/process.h"
 
 #define DEFAULT_IMAGE "RAM:/scallop/wallpaper.jpg"
-#define DEFAULT_CONFIG "RAM:/scallop/wallpaper.conf"
 
 typedef struct
 {
@@ -124,51 +125,6 @@ static int recovery_path (
     return 1;
 }
 
-static int read_text (
-    const char *path, char text[CONFIG_LIMIT]
-)
-{
-    int64_t fd =
-        kernos_call(USER_FILE_OPEN, (uintptr_t)path, 0, 0);
-    if (fd < 0)
-    {
-        return -1;
-    }
-    size_t used = 0;
-    int64_t result = 0;
-    while (used < CONFIG_LIMIT)
-    {
-        result = kernos_call(USER_FILE_READ,
-                             fd,
-                             text + used,
-                             CONFIG_LIMIT - used);
-        if (result <= 0)
-        {
-            break;
-        }
-        for (int64_t i = 0; i < result; i++)
-        {
-            if (!text[used + i])
-            {
-                result = -1;
-                break;
-            }
-        }
-        if (result < 0)
-        {
-            break;
-        }
-        used += result;
-    }
-    kernos_call(USER_FILE_CLOSE, fd, 0, 0);
-    if (result < 0 || used == CONFIG_LIMIT)
-    {
-        return -1;
-    }
-    text[used] = 0;
-    return used;
-}
-
 static int parse_config (
     wallpaper_t *config, char *text
 )
@@ -214,13 +170,13 @@ static int read_config (
 )
 {
     char text[CONFIG_LIMIT], recovery[FS_MAX_PATH];
-    if (read_text(path, text) >= 0 &&
+    if (config_read(path, text, sizeof(text)) >= 0 &&
         parse_config(config, text))
     {
         return 1;
     }
     if (recovery_path(path, recovery) &&
-        read_text(recovery, text) >= 0 &&
+        config_read(recovery, text, sizeof(text)) >= 0 &&
         parse_config(config, text))
     {
         return 1;
@@ -299,7 +255,8 @@ static int save_config (
     {
         return 1;
     }
-    int bytes = read_text(argv[2], previous);
+    int bytes =
+        config_read(argv[2], previous, sizeof(previous));
     if (bytes >= 0)
     {
         memcpy(check, previous, bytes + 1);
@@ -311,7 +268,9 @@ static int save_config (
     {
         // Keep the last recoverable contents if a previous
         // save left the main filename missing.
-        bytes = read_text(recovery, previous);
+        bytes = config_read(recovery,
+                            previous,
+                            sizeof(previous));
         if (bytes >= 0)
         {
             memcpy(check, previous, bytes + 1);
@@ -412,6 +371,29 @@ static void paint (
     gfx_damage(surface, (gfx_rect_t){0, 0, w, h});
 }
 
+static int select_config (
+    wallpaper_t *config, const char *path
+)
+{
+    if (path)
+    {
+        return read_config(config, path);
+    }
+    return read_config(config, WALLPAPER_OVERRIDE) ||
+           read_config(config, WALLPAPER_CONFIG) ||
+           read_config(config, WALLPAPER_DEFAULT);
+}
+
+static int same_config (
+    const wallpaper_t *left, const wallpaper_t *right
+)
+{
+    return left->background == right->background &&
+           left->mode == right->mode &&
+           left->origin == right->origin &&
+           strcmp(left->image, right->image);
+}
+
 int main (
     int argc, char **argv
 )
@@ -420,19 +402,34 @@ int main (
     {
         return save_config(argc, argv);
     }
+    if (argc == 3 && strcmp(argv[1], "--validate"))
+    {
+        image_t check;
+        if (!image_load(argv[2], &check))
+        {
+            return 2;
+        }
+        image_release(&check);
+        return 0;
+    }
     int64_t session = gfx_session(GFX_SESSION_GET);
     if (session <= 0)
     {
         print("Wallpaper needs a Scallop session\n");
         return 1;
     }
+    const char *path = argc > 1 ? argv[1] : 0;
     wallpaper_t config;
     image_t image;
-    if (!read_config(&config,
-                     argc > 1 ? argv[1] : DEFAULT_CONFIG) ||
+    if (!select_config(&config, path) ||
         !image_load(config.image, &image))
     {
-        return 2;
+        if (path ||
+            !read_config(&config, WALLPAPER_DEFAULT) ||
+            !image_load(config.image, &image))
+        {
+            return 2;
+        }
     }
     gfx_display_t mode;
     gfx_surface_t surface;
@@ -451,8 +448,38 @@ int main (
     {
         return 3;
     }
+    const user_request_header_t timer =
+        PROCESS_REQUEST(user_request_header_t);
+    uint64_t checked = 0;
+    wallpaper_t previous = config;
     for (;;)
     {
+        uint64_t now = kernos_call(USER_PROCESS_V1,
+                                   PROCESS_TIME,
+                                   &timer,
+                                   sizeof(timer));
+        if (now >= checked)
+        {
+            checked = now + 750;
+            wallpaper_t next;
+            if (select_config(&next, path) &&
+                !same_config(&previous, &next))
+            {
+                previous = next;
+                if (image_load(next.image, &image))
+                {
+                    paint(&surface, &next, &image);
+                    image_release(&image);
+                    if (gfx_present(&surface))
+                    {
+                        return 4;
+                    }
+                    print(
+                        "Wallpaper configuration applied\n"
+                    );
+                }
+            }
+        }
         proc_idle();
     }
 }

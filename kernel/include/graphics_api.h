@@ -23,7 +23,8 @@ enum
     GFX_SURFACE_UNPUBLISH = 13,
     GFX_VIEW_NEXT = 14,
     GFX_VIEW_UNMAP = 15,
-    GFX_VIEW_READ = 16
+    GFX_VIEW_READ = 16,
+    GFX_SURFACE_REPLACE = 17
 };
 
 enum
@@ -88,6 +89,15 @@ typedef struct
     user_request_header_t header;
     uint64_t handle, session;
 } gfx_publish_request_t;
+
+typedef struct
+{
+    user_request_header_t header;
+    uint64_t previous, replacement, session;
+} gfx_replace_request_t;
+
+_Static_assert(sizeof(gfx_replace_request_t) == 32,
+               "Surface replacement request");
 
 typedef struct
 {

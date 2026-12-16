@@ -12,6 +12,8 @@ typedef struct
     uint32_t volume;
     int readonly;
     unsigned users;
+    uint64_t revision;
+    int offline;
 } mount_t;
 
 typedef struct
@@ -25,6 +27,10 @@ typedef struct
 
 static mount_t mounts[MOUNT_LIMIT];
 static file_t files[FILE_LIMIT];
+static uint32_t root_volume = VFS_RAM;
+static uint32_t protected_root = VFS_RAM;
+static int admin_access;
+static uint64_t revision_sequence;
 
 int ramfs_init (void);
 
@@ -40,7 +46,8 @@ static mount_t *find_mount (
 )
 {
     for (unsigned i = 0; i < MOUNT_LIMIT; i++)
-        if (mounts[i].ops && mounts[i].volume == volume)
+        if (mounts[i].ops && !mounts[i].offline &&
+            mounts[i].volume == volume)
             return &mounts[i];
     return 0;
 }
@@ -59,8 +66,12 @@ int vfs_mount (
     for (unsigned i = 0; i < MOUNT_LIMIT; i++)
         if (!mounts[i].ops)
         {
-            mounts[i] = (mount_t){
-                ops, context, volume, readonly, 0};
+            mounts[i] =
+                (mount_t){.ops = ops,
+                          .context = context,
+                          .volume = volume,
+                          .readonly = readonly,
+                          .revision = ++revision_sequence};
             return 0;
         }
     return K_NOSPACE;
@@ -82,6 +93,47 @@ int vfs_unmount (
         return status;
     mount->ops->release(mount->context);
     *mount = (mount_t){0};
+    if (root_volume == volume)
+    {
+        root_volume = VFS_RAM;
+    }
+    return 0;
+}
+
+void vfs_disconnect (
+    uint32_t volume
+)
+{
+    mount_t *mount = find_mount(volume);
+    if (!mount || volume == VFS_RAM)
+    {
+        return;
+    }
+    if (root_volume == volume)
+    {
+        root_volume = VFS_RAM;
+    }
+    mount->offline = 1;
+    if (!mount->users)
+    {
+        mount->ops->release(mount->context);
+        *mount = (mount_t){0};
+    }
+}
+
+int vfs_bind_root (
+    uint32_t volume
+)
+{
+    if (volume == VFS_RAM || !find_mount(volume))
+    {
+        return K_PATH;
+    }
+    if (root_volume != VFS_RAM && root_volume != volume)
+    {
+        return K_BUSY;
+    }
+    root_volume = protected_root = volume;
     return 0;
 }
 
@@ -90,7 +142,8 @@ int vfs_sync (
 )
 {
     for (unsigned i = 0; i < MOUNT_LIMIT; i++)
-        if (mounts[i].ops && mounts[i].ops->sync)
+        if (mounts[i].ops && !mounts[i].offline &&
+            mounts[i].ops->sync)
         {
             int status =
                 mounts[i].ops->sync(mounts[i].context);
@@ -110,6 +163,11 @@ static const char *prefix (
     {
         *volume = VFS_RAM;
         return path + 4;
+    }
+    if (strncmp(path, "X:/", 3) && root_volume != VFS_RAM)
+    {
+        *volume = root_volume;
+        return path + 2;
     }
     uint64_t id = 0;
     const char *p = path;
@@ -252,6 +310,113 @@ static mount_t *resolve_mount (
     return *local ? find_mount(id) : 0;
 }
 
+void vfs_admin_access (
+    int enabled
+)
+{
+    // Trusted callers must finish the operation before
+    // returning to the scheduler.
+    admin_access = enabled;
+}
+
+static int same_component (
+    const char *name, size_t length, const char *expected
+)
+{
+    if (length != (size_t)strlen(expected))
+    {
+        return 0;
+    }
+    for (size_t i = 0; i < length; i++)
+    {
+        char ch = name[i];
+        if (ch >= 'A' && ch <= 'Z')
+        {
+            ch += 'a' - 'A';
+        }
+        if (ch != expected[i])
+        {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int admin_path (
+    const mount_t *mount, const char *local, int mutation
+)
+{
+    if (admin_access || mount->volume != protected_root ||
+        protected_root == VFS_RAM)
+    {
+        return 0;
+    }
+
+    // Compare both the supplied component and its on-disk
+    // name because FAT accepts a separate 8.3 alias.
+    static const char *const names[] = {
+        "config", "system", "admin"};
+    const char *end = local;
+    for (unsigned i = 0; i < sizeof(names) / sizeof(*names);
+         i++)
+    {
+        if (!end[1])
+        {
+            return mutation;
+        }
+        const char *start = ++end;
+        while (*end && *end != '/')
+        {
+            end++;
+        }
+        if (!same_component(start, end - start, names[i]))
+        {
+            char lookup[FS_MAX_PATH];
+            fs_info_t info;
+            size_t length = end - local;
+            if (length >= sizeof(lookup))
+            {
+                return 1;
+            }
+            memcpy(lookup, local, length);
+            lookup[length] = 0;
+            int status = mount->ops->stat(mount->context,
+                                          lookup,
+                                          &info);
+            if (status)
+            {
+                return status != K_NOENT &&
+                       status != K_NOTDIR;
+            }
+            if (!same_component(info.name,
+                                strlen(info.name),
+                                names[i]))
+            {
+                return 0;
+            }
+        }
+        if (!*end)
+        {
+            return mutation || i == 2;
+        }
+    }
+    return 1;
+}
+
+int vfs_revision (
+    const char *path, uint64_t *revision
+)
+{
+    const char *local;
+    const mount_t *mount = resolve_mount(path, &local);
+    if (!mount)
+    {
+        return K_PATH;
+    }
+    *revision = mount->revision;
+    return 0;
+}
+
 int vfs_sync_path (
     const char *path
 )
@@ -275,6 +440,10 @@ int vfs_stat (
         return K_INVALID;
     if (!mount)
         return K_PATH;
+    if (admin_path(mount, local, 0))
+    {
+        return K_DENIED;
+    }
     int status =
         mount->ops->stat(mount->context, local, info);
     if (!status && mount->readonly)
@@ -344,6 +513,10 @@ int vfs_readdir (
         return K_INVALID;
     if (!mount)
         return K_PATH;
+    if (admin_path(mount, local, 0))
+    {
+        return K_DENIED;
+    }
     int status = mount->ops->readdir(
         mount->context, local, cookie, info
     );
@@ -360,11 +533,29 @@ int vfs_create (
     mount_t *mount = resolve_mount(path, &local);
     if (!mount)
         return K_PATH;
+    if (admin_path(mount, local, type == FS_FILE))
+    {
+        return K_DENIED;
+    }
     if (mount->readonly)
         return K_READONLY;
     if (!local[1])
         return K_EXISTS;
+    mount->revision = ++revision_sequence;
     return mount->ops->create(mount->context, local, type);
+}
+
+int vfs_check_remove_tree (
+    const char *path
+)
+{
+    const char *local;
+    mount_t *mount = resolve_mount(path, &local);
+    if (!mount)
+    {
+        return K_PATH;
+    }
+    return admin_path(mount, local, 1) ? K_DENIED : 0;
 }
 
 int vfs_remove (
@@ -375,12 +566,17 @@ int vfs_remove (
     mount_t *mount = resolve_mount(path, &local);
     if (!mount)
         return K_PATH;
+    if (admin_path(mount, local, 1))
+    {
+        return K_DENIED;
+    }
     if (mount->readonly)
         return K_READONLY;
     // Disallow namespace changes with open files on this
     // mount, including aliases.
     if (mount->users || !local[1])
         return K_BUSY;
+    mount->revision = ++revision_sequence;
     return mount->ops->remove(mount->context, local, type);
 }
 
@@ -395,10 +591,15 @@ int vfs_rename (
         return K_PATH;
     if (a != b)
         return K_CROSS_DEVICE;
+    if (admin_path(a, source, 1) || admin_path(b, dest, 1))
+    {
+        return K_DENIED;
+    }
     if (a->readonly)
         return K_READONLY;
     if (a->users || !source[1] || !dest[1])
         return K_BUSY;
+    a->revision = ++revision_sequence;
     return a->ops->rename(a->context, source, dest);
 }
 
@@ -417,6 +618,10 @@ int vfs_open (
     mount_t *mount = resolve_mount(path, &local);
     if (!mount)
         return K_PATH;
+    if (admin_path(mount, local, flags & VFS_WRITE))
+    {
+        return K_DENIED;
+    }
     if ((flags & VFS_WRITE) && mount->readonly)
         return K_READONLY;
     unsigned fd = 0;
@@ -442,6 +647,7 @@ int vfs_open (
         return K_READONLY;
     if ((flags & VFS_TRUNCATE) && info.size)
     {
+        mount->revision = ++revision_sequence;
         status =
             mount->ops->truncate(mount->context, local);
         if (status < 0)
@@ -475,6 +681,10 @@ int64_t vfs_read (
     if (!f || !(f->flags & VFS_READ) || (!buf && size) ||
         size > INT64_MAX)
         return K_INVALID;
+    if (f->mount->offline)
+    {
+        return K_IO;
+    }
     int64_t n = f->mount->ops->read(f->mount->context,
                                     f->path,
                                     f->offset,
@@ -495,6 +705,10 @@ int64_t vfs_read_at (
         (!buffer && size) || size > INT64_MAX)
     {
         return K_INVALID;
+        if (file->mount->offline)
+        {
+            return K_IO;
+        }
     }
     return file->mount->ops->read(file->mount->context,
                                   file->path,
@@ -512,6 +726,10 @@ int64_t vfs_write (
     if (!f || !(f->flags & VFS_WRITE) || (!buf && size) ||
         size > INT64_MAX)
         return K_INVALID;
+    if (f->mount->offline)
+    {
+        return K_IO;
+    }
     if (f->flags & VFS_APPEND)
     {
         fs_info_t info;
@@ -525,6 +743,10 @@ int64_t vfs_write (
     int64_t n = f->mount->ops->write(
         f->mount->context, f->path, f->offset, buf, size
     );
+    if (size)
+    {
+        f->mount->revision = ++revision_sequence;
+    }
     if (n > 0)
         f->offset += n;
     return n;
@@ -538,6 +760,16 @@ int vfs_close (
     if (!f)
         return K_INVALID;
     mount_t *mount = f->mount;
+    if (mount->offline)
+    {
+        f->mount = 0;
+        if (!--mount->users)
+        {
+            mount->ops->release(mount->context);
+            *mount = (mount_t){0};
+        }
+        return K_IO;
+    }
     int status = (f->flags & VFS_WRITE) && mount->ops->sync
                      ? mount->ops->sync(mount->context)
                      : 0;

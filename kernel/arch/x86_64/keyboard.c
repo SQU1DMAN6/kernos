@@ -1,7 +1,8 @@
 #include "../../include/keyboard.h"
+#include "../../include/admin.h"
 #include "../../include/clock.h"
-#include "../../include/io.h"
 #include "../../include/input.h"
+#include "../../include/io.h"
 #include "../../include/keyboard_map.h"
 #include "../../include/process.h"
 #include "../../include/shell.h"
@@ -246,7 +247,9 @@ static void drain_controller (
             else
             {
                 mouse_used = 0;
-                input_pointer(&ps2_mouse, (user_event_t){.type = INPUT_POINTER});
+                input_pointer(&ps2_mouse,
+                              (user_event_t){
+                                  .type = INPUT_POINTER});
             }
             continue;
         }
@@ -416,6 +419,10 @@ static void apply_key (
     }
 
     unsigned key = key_value(code, is_extended, shifted);
+    if (admin_capture_key(control ? 0 : key))
+    {
+        return;
+    }
     if (checking_cancel)
     {
         cancelled |= key == 27;
@@ -577,7 +584,8 @@ void keyboard_process (
         // into the raw event stream, never into the CLI.
         key_queue_lost = 0;
         key_tail = key_head;
-        process_input_event(&(user_event_t){.type = INPUT_RESET});
+        process_input_event(&(user_event_t){
+            .type = INPUT_RESET});
         unsigned modifiers = input_modifiers();
         for (unsigned i = 0; i < 256; i++)
         {
@@ -591,16 +599,25 @@ void keyboard_process (
             }
         }
         process_input_event(&(user_event_t){
-            .type = INPUT_POINTER, .buttons = input_buttons()});
+            .type = INPUT_POINTER,
+            .buttons = input_buttons()});
     }
 
     while (key_head != key_tail)
     {
         key_event_t key =
             key_events[key_tail++ % QUEUE_CAPACITY];
+        unsigned code =
+            key.code | (key.extended ? 0x100U : 0);
+        if (admin_attention_key(code,
+                                key.modifiers,
+                                key.flags))
+        {
+            continue;
+        }
         process_input_event(&(user_event_t){
             .type = INPUT_KEY,
-            .code = key.code | (key.extended ? 0x100U : 0),
+            .code = code,
             .modifiers = key.modifiers,
             .flags = key.flags});
         if (key.flags & INPUT_PRESS)

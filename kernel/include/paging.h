@@ -33,6 +33,7 @@ int vm_unmap (void *pointer, size_t size);
 typedef struct
 {
     uint64_t *root;
+    uint64_t owned_pages;
 } vm_space_t;
 
 enum

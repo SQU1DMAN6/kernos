@@ -1,4 +1,5 @@
 #include "../include/block.h"
+#include "../include/clock.h"
 #include "../include/disk_endian.h"
 #include "../include/fat32.h"
 #include "../include/memory.h"
@@ -20,6 +21,8 @@ typedef struct
 static storage_info_t disks[BLOCK_DEVICE_LIMIT];
 static storage_info_t partitions[PARTITION_LIMIT];
 static size_t partition_count;
+static int inventory_truncated;
+static int disconnected[BLOCK_DEVICE_LIMIT];
 static block_device_t partition_devices[PARTITION_LIMIT];
 
 static int slice_read (
@@ -202,16 +205,16 @@ static int collect (
         if (zero_guid(p + 16) || begin < gpt->first ||
             end > gpt->last || begin > end)
             goto rejected;
-        for (size_t j = 0; j < partition_count; j++)
+        for (size_t j = start; j < partition_count; j++)
         {
             const storage_info_t *existing = &partitions[j];
-            if (same_bytes(existing->guid, p + 16, 16) ||
-                (j >= start && begin <= existing->end_lba &&
-                 end >= existing->start_lba))
+            if (begin <= existing->end_lba &&
+                end >= existing->start_lba)
                 goto rejected;
         }
         if (partition_count == PARTITION_LIMIT)
         {
+            inventory_truncated = 1;
             status = K_NOSPACE;
             goto rejected;
         }
@@ -337,6 +340,45 @@ int storage_list (
     return 1;
 }
 
+void storage_poll (
+    void
+)
+{
+    static uint64_t next_poll;
+    uint64_t now = clock_ms();
+    if (now < next_poll)
+    {
+        return;
+    }
+    next_poll = now + 250;
+    for (size_t i = 0; i < block_count(); i++)
+    {
+        const block_device_t *disk = block_device(i);
+        if (disconnected[i] || !disk->present ||
+            disk->present(disk->context))
+        {
+            continue;
+        }
+        disconnected[i] = 1;
+        disks[i].writable = 0;
+        disks[i].table_status = K_IO;
+        serial_write_string("[ STORAGE ] Device removed ");
+        serial_write_hex32(i);
+        serial_write_char('\n');
+        for (size_t j = 0; j < partition_count; j++)
+        {
+            storage_info_t *part = &partitions[j];
+            if (part->disk == i)
+            {
+                part->table_status = K_IO;
+                part->mode = STORAGE_UNMOUNTED;
+                part->writable = 0;
+                vfs_disconnect(j);
+            }
+        }
+    }
+}
+
 int storage_mount (
     unsigned index, int writable
 )
@@ -377,4 +419,160 @@ int storage_unmount (
     if (!status)
         partitions[index].mode = STORAGE_UNMOUNTED;
     return status;
+}
+
+static int hex_digit (
+    char digit
+)
+{
+    if (digit >= '0' && digit <= '9')
+    {
+        return digit - '0';
+    }
+    if (digit >= 'A' && digit <= 'F')
+    {
+        return digit - 'A' + 10;
+    }
+    return digit >= 'a' && digit <= 'f' ? digit - 'a' + 10
+                                        : -1;
+}
+
+static int parse_uuid (
+    const char *text, uint8_t guid[16]
+)
+{
+    if (strlen(text) != 36)
+    {
+        return 0;
+    }
+    // GPT stores the first three fields least significant
+    // byte first. The remaining eight bytes retain their
+    // order.
+    static const uint8_t order[] = {3,
+                                    2,
+                                    1,
+                                    0,
+                                    5,
+                                    4,
+                                    7,
+                                    6,
+                                    8,
+                                    9,
+                                    10,
+                                    11,
+                                    12,
+                                    13,
+                                    14,
+                                    15};
+    for (unsigned i = 0; i < sizeof(order); i++)
+    {
+        if ((i == 4 || i == 6 || i == 8 || i == 10) &&
+            *text++ != '-')
+        {
+            return 0;
+        }
+        int high = hex_digit(*text++),
+            low = hex_digit(*text++);
+        if (high < 0 || low < 0)
+        {
+            return 0;
+        }
+        guid[order[i]] = (high << 4) | low;
+    }
+    return !zero_guid(guid);
+}
+
+int storage_find_uuid (
+    const char *uuid, unsigned *partition
+)
+{
+    uint8_t guid[16];
+    if (!parse_uuid(uuid, guid))
+    {
+        return K_INVALID;
+    }
+    if (inventory_truncated)
+    {
+        return K_NOSPACE;
+    }
+    size_t match = partition_count;
+    for (size_t i = 0; i < partition_count; i++)
+    {
+        if (same_bytes(guid,
+                       partitions[i].guid,
+                       sizeof(guid)))
+        {
+            if (match != partition_count)
+            {
+                return K_AMBIGUOUS;
+            }
+            match = i;
+        }
+    }
+    if (match == partition_count)
+    {
+        return K_NOENT;
+    }
+    *partition = match;
+    return 0;
+}
+
+int storage_mount_uuid (
+    const char *uuid, int writable
+)
+{
+    unsigned partition;
+    int status = storage_find_uuid(uuid, &partition);
+    if (status < 0)
+    {
+        return status;
+    }
+    storage_mode_t mode = partitions[partition].mode;
+    if (mode != STORAGE_UNMOUNTED)
+    {
+        return mode == STORAGE_RO && writable ? K_READONLY
+                                              : 0;
+    }
+    return storage_mount(partition, writable);
+}
+
+int storage_boot_root (
+    const boot_info_t *boot
+)
+{
+    char root[sizeof(
+        "PARTUUID=00000000-0000-0000-0000-000000000000"
+    )];
+    char mode[3];
+    int selected =
+        boot_option_value(boot, "root", root, sizeof(root));
+    if (!selected)
+    {
+        return 0;
+    }
+    int access = boot_option_value(
+        boot, "rootmode", mode, sizeof(mode)
+    );
+    int writable = access == 1 && strcmp(mode, "rw");
+    if (selected < 0 || !strncmp(root, "PARTUUID=", 9) ||
+        access < 0 ||
+        (access && !writable && !strcmp(mode, "ro")))
+    {
+        return K_INVALID;
+    }
+    unsigned partition;
+    int status = storage_find_uuid(root + 9, &partition);
+    if (!status)
+    {
+        status = storage_mount(partition, writable);
+    }
+    if (!status)
+    {
+        status = vfs_bind_root(partition);
+        if (status < 0)
+        {
+            storage_unmount(partition);
+        }
+    }
+    return status < 0 ? status : 1;
 }

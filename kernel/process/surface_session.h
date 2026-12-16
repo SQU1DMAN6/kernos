@@ -17,6 +17,10 @@ surface_session_begin (const surface_caller_t *caller);
 int64_t
 surface_session_get (const surface_caller_t *caller);
 int surface_session_end (process_surfaces_t *owner);
+int64_t surface_replace (const surface_caller_t *caller,
+                         process_surface_t *previous,
+                         process_surface_t *replacement,
+                         uint64_t id);
 int64_t surface_publish (const surface_caller_t *caller,
                          process_surface_t *surface,
                          uint64_t id,

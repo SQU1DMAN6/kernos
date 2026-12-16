@@ -50,7 +50,7 @@ clangd-check: compile_commands.json
 
 run: iso
 	qemu-system-x86_64 -cpu max -m $(QEMU_MEMORY) -accel tcg -machine q35 \
-		-cdrom $(KERNEL).iso -display sdl -serial stdio
+		-cdrom $(KERNEL).iso -display sdl -serial stdio \
 
 test-disk:
 	python3 tests/storage_image.py $(BUILD)

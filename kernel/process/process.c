@@ -1,11 +1,16 @@
 #include "../include/process.h"
+#include "../include/admin.h"
+#include "../include/admin_api.h"
 #include "../include/clock.h"
 #include "../include/elf.h"
+#include "../include/inspect_api.h"
 #include "../include/io.h"
 #include "../include/keyboard.h"
+#include "../include/memory.h"
 #include "../include/pmm.h"
 #include "../include/serial.h"
 #include "../include/status.h"
+#include "../include/storage_api.h"
 #include "../include/string.h"
 #include "../include/terminal.h"
 #include "../include/timer.h"
@@ -13,6 +18,7 @@
 #include "io.h"
 #include "surface.h"
 #include "surface_session.h"
+#include "tty.h"
 
 #define KERNEL_STACK_PAGES 8
 #define PROCESS_INPUT_SIZE 128
@@ -41,13 +47,18 @@ typedef struct
     process_result_t result;
     user_io_t io;
     process_surfaces_t surfaces;
-    char cwd[FS_MAX_PATH];
+    char cwd[FS_MAX_PATH], executable[FS_MAX_PATH];
     uint8_t input[PROCESS_INPUT_SIZE];
     unsigned input_head, input_tail;
     user_event_t events[PROCESS_EVENT_SIZE];
     unsigned event_head, event_tail;
     int reset_input;
-    uint64_t idle_until;
+    uint64_t idle_until, admin_request;
+    int admin_result;
+    int storage_startup;
+    int absolute_pointer;
+    process_window_request_t window;
+    tty_t *tty;
     struct
     {
         uintptr_t address;
@@ -59,8 +70,15 @@ static process_t processes[PROCESS_LIMIT];
 static process_t *current, *foreground, *input_owner;
 static process_t *forward_target;
 static int routed_input;
+static char clipboard[PROCESS_CLIPBOARD_LIMIT];
+static size_t clipboard_size;
+static uint64_t document_requester;
+static char document_path[FS_MAX_PATH];
 static uint64_t next_pid = 1;
 static unsigned next_slot;
+static uint64_t process_generation;
+static inspect_exit_t recent[PROCESS_LIMIT];
+static unsigned recent_count, recent_next;
 static _Alignas(16) uint8_t initial_fp[512];
 static int fp_ready;
 static void queue_event (process_t *task,
@@ -103,7 +121,8 @@ static int submit (
     vm_space_t *space,
     uintptr_t entry,
     uintptr_t stack,
-    process_t **result
+    process_t **result,
+    const char *canonical
 )
 {
     if (!vm_nx_supported())
@@ -142,6 +161,11 @@ static int submit (
                                           .ss = 0x2b,
                                           .rflags = 0x202};
         sys_pwd(task->cwd, sizeof(task->cwd));
+        if (canonical)
+        {
+            strcpy(task->executable, canonical);
+        }
+        process_generation++;
         init_fp();
         memcpy(task->fp, initial_fp, sizeof(task->fp));
         task->state = RUNNABLE;
@@ -151,8 +175,11 @@ static int submit (
     return K_NOSPACE;
 }
 
-int64_t process_spawn (
-    vm_space_t *space, uintptr_t entry, uintptr_t stack
+int64_t process_spawn_elf (
+    vm_space_t *space,
+    uintptr_t entry,
+    uintptr_t stack,
+    const char *canonical
 )
 {
     if (!timer_preemptive())
@@ -160,7 +187,8 @@ int64_t process_spawn (
         return K_UNSUPPORTED;
     }
     process_t *task;
-    int status = submit(space, entry, stack, &task);
+    int status =
+        submit(space, entry, stack, &task, canonical);
     return status < 0 ? status : (int64_t)task->pid;
 }
 
@@ -168,10 +196,31 @@ static void reap (
     process_t *task
 )
 {
+    admin_requester_exit(task->pid);
+    recent[recent_next++ % PROCESS_LIMIT] =
+        (inspect_exit_t){
+            .pid = task->pid,
+            .parent = task->parent,
+            .status = task->result.status,
+            .faulted = task->result.faulted,
+            .vector = task->result.vector,
+    };
+    if (recent_count < PROCESS_LIMIT)
+    {
+        recent_count++;
+    }
+    process_generation++;
     if (task == foreground)
     {
         routed_input = 0;
         forward_target = 0;
+        memset(clipboard, 0, clipboard_size);
+        clipboard_size = 0;
+    }
+    if (document_requester == task->pid ||
+        task == foreground)
+    {
+        document_requester = 0;
     }
     if (forward_target == task)
     {
@@ -184,9 +233,11 @@ static void reap (
             .type = INPUT_RESET});
     }
     user_io_close(&task->io);
+    tty_task_exit(task->pid);
     surface_close(&task->surfaces, &task->space);
     vm_space_destroy(&task->space);
     pmm_free(task->kernel_stack, KERNEL_STACK_PAGES);
+    task->kernel_stack = 0;
     for (unsigned i = 0; i < PROCESS_LIMIT; i++)
     {
         process_t *child = &processes[i];
@@ -213,6 +264,7 @@ int process_pump (
     void
 )
 {
+    admin_poll();
     for (unsigned i = 0; i < PROCESS_LIMIT; i++)
     {
         unsigned slot = (next_slot + i) % PROCESS_LIMIT;
@@ -268,6 +320,8 @@ void process_release_routed_input (
         queue_event(forward_target, &reset);
         forward_target = 0;
         routed_input = 0;
+        memset(clipboard, 0, clipboard_size);
+        clipboard_size = 0;
     }
 }
 
@@ -282,25 +336,42 @@ void process_preempt (
     }
 }
 
-int process_enter (
+static int enter (
     vm_space_t *space,
     uintptr_t entry,
     uintptr_t stack,
-    process_result_t *result
+    process_result_t *result,
+    int storage_startup,
+    const char *canonical
 )
 {
     if (foreground || current)
     {
         return K_BUSY;
     }
-    int status = submit(space, entry, stack, &foreground);
+    if (storage_startup && !timer_preemptive())
+    {
+        return K_UNSUPPORTED;
+    }
+    int status =
+        submit(space, entry, stack, &foreground, canonical);
     if (status < 0)
     {
         return status;
     }
+    foreground->storage_startup = storage_startup;
+    uint64_t deadline =
+        storage_startup ? clock_ms() + 5000 : 0;
     input_owner = foreground;
     while (foreground->state != EXITED)
     {
+        storage_poll();
+        if (deadline && clock_ms() >= deadline &&
+            foreground->state == RUNNABLE)
+        {
+            foreground->state = EXITING;
+            foreground->result.status = K_AGAIN;
+        }
         int dispatched = process_pump();
         uint64_t tick = timer_ticks;
         keyboard_poll_sources();
@@ -321,8 +392,45 @@ int process_enter (
     }
     *result = foreground->result;
     foreground->state = UNUSED;
+    process_generation++;
     foreground = input_owner = 0;
     return 0;
+}
+
+int process_enter (
+    vm_space_t *space,
+    uintptr_t entry,
+    uintptr_t stack,
+    process_result_t *result
+)
+{
+    return enter(space, entry, stack, result, 0, 0);
+}
+
+int process_enter_storage (
+    vm_space_t *space,
+    uintptr_t entry,
+    uintptr_t stack,
+    process_result_t *result
+)
+{
+    return enter(space,
+                 entry,
+                 stack,
+                 result,
+                 1,
+                 "RAM:/system/bin/storage-init.elf");
+}
+
+int process_enter_elf (
+    vm_space_t *space,
+    uintptr_t entry,
+    uintptr_t stack,
+    process_result_t *result,
+    const char *canonical
+)
+{
+    return enter(space, entry, stack, result, 0, canonical);
 }
 
 static int64_t console_write (
@@ -343,6 +451,12 @@ static int64_t console_write (
     if (size > PAGE_SIZE)
     {
         size = PAGE_SIZE;
+    }
+    if (current->tty && size)
+    {
+        return tty_write(current->tty,
+                         (const void *)address,
+                         size);
     }
     char buffer[128];
     for (size_t used = 0; used < size;)
@@ -401,6 +515,12 @@ static int64_t console_read (
     {
         return 0;
     }
+    if (current->tty)
+    {
+        return tty_read(current->tty,
+                        (void *)address,
+                        size);
+    }
 
     uint8_t buffer[PROCESS_INPUT_SIZE];
     size_t count =
@@ -450,12 +570,139 @@ void process_input_event (
 )
 {
     uint64_t flags = interrupts_save();
+    if (event->type == INPUT_RESET)
+    {
+        admin_reset_input();
+    }
+    if (admin_capturing())
+    {
+        interrupts_restore(flags);
+        return;
+    }
     queue_event(input_owner, event);
     if (routed_input && event->type == INPUT_RESET)
     {
         queue_event(forward_target, event);
     }
     interrupts_restore(flags);
+}
+
+void process_admin_reset_input (
+    void
+)
+{
+    uint64_t flags = interrupts_save();
+    const user_event_t reset = {.type = INPUT_RESET};
+    queue_event(input_owner, &reset);
+    queue_event(forward_target, &reset);
+    if (foreground)
+    {
+        foreground->input_tail = foreground->input_head;
+    }
+    interrupts_restore(flags);
+}
+
+static process_t *live_task (
+    uint64_t pid
+)
+{
+    for (unsigned i = 0; i < PROCESS_LIMIT; i++)
+    {
+        if (processes[i].pid == pid &&
+            processes[i].state == RUNNABLE)
+        {
+            return &processes[i];
+        }
+    }
+    return 0;
+}
+
+const char *process_admin_name (
+    uint64_t pid
+)
+{
+    const process_t *task = live_task(pid);
+    if (!task)
+    {
+        return "";
+    }
+    const char *name = task->executable;
+    for (const char *p = name; *p; p++)
+    {
+        if (*p == '/')
+        {
+            name = p + 1;
+        }
+    }
+    return name;
+}
+
+static int protected_task (
+    const process_t *task
+)
+{
+    return task == foreground || task->storage_startup;
+}
+
+int process_admin_validate (
+    uint64_t requester, unsigned action, uint64_t target
+)
+{
+    const process_t *task = live_task(requester);
+    if (!task || task != (routed_input ? forward_target
+                                       : input_owner))
+    {
+        return K_DENIED;
+    }
+    if (action == ADMIN_TERMINATE)
+    {
+        const process_t *victim = live_task(target);
+        return !victim                  ? K_NOENT
+               : protected_task(victim) ? K_DENIED
+                                        : 0;
+    }
+    return !target && (action == ADMIN_POWEROFF ||
+                       action == ADMIN_REBOOT)
+               ? 0
+               : K_INVALID;
+}
+
+void process_admin_complete (
+    uint64_t requester, uint64_t request, int result
+)
+{
+    process_t *task = live_task(requester);
+    if (task && task->admin_request == request)
+    {
+        task->admin_result = result;
+        task->idle_until = 0;
+    }
+}
+
+static int terminate (
+    process_t *task
+)
+{
+    task->result.status = 143;
+    task->state = EXITING;
+    return 0;
+}
+
+int process_admin_terminate (
+    uint64_t target
+)
+{
+    process_t *task = live_task(target);
+    if (!task || protected_task(task))
+    {
+        return K_DENIED;
+    }
+    serial_write_string(
+        "[ PROCESS ] Administrator terminated PID "
+    );
+    serial_write_hex64(target);
+    serial_write_char('\n');
+    return terminate(task);
 }
 
 static process_t *live_child (
@@ -573,9 +820,7 @@ static int terminate_child (
     {
         return K_NOENT;
     }
-    task->result.status = 143;
-    task->state = EXITING;
-    return 0;
+    return terminate(task);
 }
 
 static int next_event (
@@ -615,6 +860,7 @@ static int collect_child (
             }
             *result = task->result;
             task->state = UNUSED;
+            process_generation++;
             return 0;
         }
     }
@@ -672,7 +918,7 @@ static int64_t wait_child (
 }
 
 static int64_t spawn_arguments (
-    const process_arguments_t *request
+    const process_arguments_t *request, uintptr_t directory
 )
 {
     if (request->reserved ||
@@ -699,9 +945,40 @@ static int64_t spawn_arguments (
     {
         args[i] = strings[i];
     }
-    return elf_spawn_args(args[0],
-                          request->count + 1,
-                          args);
+    if (!directory)
+    {
+        return elf_spawn_args(args[0],
+                              request->count + 1,
+                              args);
+    }
+    char path[FS_MAX_PATH], executable[FS_MAX_PATH],
+        cwd[FS_MAX_PATH];
+    status = sys_path(args[0], executable, 0);
+    if (!status)
+    {
+        status = user_copy_path(&current->space,
+                                directory,
+                                path);
+    }
+    if (!status)
+    {
+        status = sys_path(path, cwd, 0);
+    }
+    fs_info_t info;
+    if (!status)
+    {
+        status = sys_stat(cwd, &info);
+    }
+    if (status < 0 || info.type != FS_DIRECTORY)
+    {
+        return status < 0 ? status : K_NOTDIR;
+    }
+    sys_use_cwd(cwd);
+    int64_t pid = elf_spawn_args(executable,
+                                 request->count + 1,
+                                 args);
+    sys_use_cwd(current->cwd);
+    return pid;
 }
 
 static int64_t memory_call (
@@ -815,6 +1092,235 @@ static int64_t memory_call (
     return at;
 }
 
+static int window_config (
+    process_window_request_t *request
+)
+{
+    if (current != foreground ||
+        !surface_session_owner(&current->surfaces))
+    {
+        return K_BUSY;
+    }
+    process_t *child = live_child(request->pid);
+    if (!child)
+    {
+        return K_NOENT;
+    }
+    if (!request->display_width ||
+        !request->display_height ||
+        request->display_width > 4096 ||
+        request->display_height > 4096 ||
+        !request->content_width ||
+        !request->content_height ||
+        request->content_width > request->display_width ||
+        request->content_height > request->display_height ||
+        !request->logical_width ||
+        !request->logical_height ||
+        request->logical_width > request->display_width ||
+        request->logical_height > request->display_height ||
+        request->scale < 100 || request->scale > 200 ||
+        !request->glyph_width || !request->glyph_height ||
+        request->glyph_width > 64 ||
+        request->glyph_height > 128 || request->reserved ||
+        request->revision)
+    {
+        return K_INVALID;
+    }
+    request->revision = child->window.revision;
+    if (!request->revision ||
+        child->window.display_width !=
+            request->display_width ||
+        child->window.display_height !=
+            request->display_height ||
+        child->window.logical_width !=
+            request->logical_width ||
+        child->window.logical_height !=
+            request->logical_height ||
+        child->window.content_width !=
+            request->content_width ||
+        child->window.content_height !=
+            request->content_height ||
+        child->window.scale != request->scale ||
+        child->window.glyph_width != request->glyph_width ||
+        child->window.glyph_height != request->glyph_height)
+    {
+        request->revision++;
+        child->window = *request;
+    }
+    return 0;
+}
+
+static int64_t spawn_tty (
+    const process_tty_request_t *request
+)
+{
+    tty_t *tty =
+        tty_prepare_child(current->pid, request->tty);
+    if (!tty)
+    {
+        return K_BUSY;
+    }
+    int64_t pid =
+        spawn_arguments(&request->context.spawn,
+                        request->context.directory);
+    if (pid < 0)
+    {
+        return pid;
+    }
+    process_t *child = live_child(pid);
+    child->tty = tty;
+    tty_attach(tty, pid);
+    return pid;
+}
+
+static int64_t clipboard_call (
+    const process_clipboard_t *request, int writing
+)
+{
+    if (!routed_input || current != forward_target)
+    {
+        return K_BUSY;
+    }
+    if (request->size > PROCESS_CLIPBOARD_LIMIT ||
+        (!writing && clipboard_size > request->size))
+    {
+        return K_RANGE;
+    }
+    size_t size = writing ? request->size : clipboard_size;
+    if (!user_buffer(&current->space,
+                     request->address,
+                     size,
+                     writing ? 0 : VM_USER_WRITE))
+    {
+        return K_RANGE;
+    }
+    if (!writing)
+    {
+        if (size)
+        {
+            memcpy((void *)request->address,
+                   clipboard,
+                   size);
+        }
+        return size;
+    }
+    const char *input = (const void *)request->address;
+    for (size_t i = 0; i < size; i++)
+    {
+        if (!input[i])
+        {
+            return K_INVALID;
+        }
+    }
+    if (size)
+    {
+        memcpy(clipboard, input, size);
+    }
+    if (size < clipboard_size)
+    {
+        memset(clipboard + size, 0, clipboard_size - size);
+    }
+    clipboard_size = size;
+    return size;
+}
+
+static int64_t document_call (
+    const process_clipboard_t *request, int receive
+)
+{
+    if (receive)
+    {
+        if (!routed_input || current != foreground ||
+            !surface_session_owner(&current->surfaces))
+        {
+            return K_BUSY;
+        }
+        if (!document_requester)
+        {
+            return K_AGAIN;
+        }
+        size_t bytes = strlen(document_path) + 1;
+        if (request->size < bytes ||
+            !user_buffer(&current->space,
+                         request->address,
+                         bytes,
+                         VM_USER_WRITE))
+        {
+            return K_RANGE;
+        }
+        memcpy((void *)request->address,
+               document_path,
+               bytes);
+        document_requester = 0;
+        return bytes;
+    }
+    if (!routed_input || current != forward_target ||
+        document_requester)
+    {
+        return K_BUSY;
+    }
+    if (request->size)
+    {
+        return K_INVALID;
+    }
+    char path[FS_MAX_PATH];
+    int status = user_copy_path(&current->space,
+                                request->address,
+                                path);
+    if (!status)
+    {
+        status = sys_path(path, document_path, 0);
+    }
+    fs_info_t info;
+    if (!status)
+    {
+        status = sys_stat(document_path, &info);
+    }
+    if (status < 0 || info.type != FS_FILE)
+    {
+        return status < 0 ? status : K_ISDIR;
+    }
+    document_requester = current->pid;
+    return 0;
+}
+
+static int forward_pointer (
+    const process_pointer_t *request
+)
+{
+    if (!routed_input || current != foreground ||
+        !surface_session_owner(&current->surfaces))
+    {
+        return K_BUSY;
+    }
+    if (!forward_target ||
+        forward_target->state != RUNNABLE)
+    {
+        return K_NOENT;
+    }
+    user_event_t event = request->relative;
+    if (event.type != INPUT_POINTER || event.code ||
+        (event.flags & ~INPUT_POINTER_CANCEL) ||
+        event.buttons > 7 || (event.modifiers & ~15U) ||
+        request->x < 0 || request->x >= 4096 ||
+        request->y < 0 || request->y >= 4096)
+    {
+        return K_INVALID;
+    }
+    if (forward_target->absolute_pointer)
+    {
+        event.type = INPUT_POINTER_ABSOLUTE;
+        event.x = request->x;
+        event.y = request->y;
+    }
+    else
+    {
+        event.modifiers = 0;
+    }
+    queue_event(forward_target, &event);
+    return 0;
+}
+
 static int64_t process_v1_call (
     interrupt_frame_t *frame
 )
@@ -824,6 +1330,11 @@ static int64_t process_v1_call (
         user_request_header_t header;
         process_spawn_request_t spawn;
         process_arguments_t arguments;
+        process_context_t context;
+        process_window_request_t window;
+        process_tty_request_t tty;
+        process_clipboard_t clipboard;
+        process_pointer_t pointer;
         process_wait_request_t wait;
         process_event_request_t event;
         process_focus_request_t focus;
@@ -837,6 +1348,32 @@ static int64_t process_v1_call (
         break;
     case PROCESS_SPAWN_ARGS:
         expected = sizeof(request.arguments);
+        break;
+    case PROCESS_SPAWN_CONTEXT:
+        expected = sizeof(request.context);
+        break;
+    case PROCESS_SPAWN_TTY:
+        expected = sizeof(request.tty);
+        break;
+    case PROCESS_CLIPBOARD_READ:
+    case PROCESS_CLIPBOARD_WRITE:
+    case PROCESS_OPEN_DOCUMENT:
+    case PROCESS_NEXT_DOCUMENT:
+        expected = sizeof(request.clipboard);
+        break;
+    case PROCESS_WINDOW_SET:
+        expected = sizeof(request.window);
+        break;
+    case PROCESS_FORWARD_POINTER:
+        expected = sizeof(request.pointer);
+        break;
+    case PROCESS_ENABLE_ABSOLUTE_POINTER:
+    case PROCESS_TIME:
+        expected = sizeof(request.header);
+        break;
+    case PROCESS_WINDOW_GET:
+        expected = sizeof(request.window);
+        permissions = VM_USER_WRITE;
         break;
     case PROCESS_WAIT:
         expected = sizeof(request.wait);
@@ -877,7 +1414,48 @@ static int64_t process_v1_call (
     case PROCESS_SPAWN:
         return spawn(request.spawn.path);
     case PROCESS_SPAWN_ARGS:
-        return spawn_arguments(&request.arguments);
+        return spawn_arguments(&request.arguments, 0);
+    case PROCESS_SPAWN_CONTEXT:
+        return spawn_arguments(&request.context.spawn,
+                               request.context.directory);
+    case PROCESS_WINDOW_SET:
+        return window_config(&request.window);
+    case PROCESS_SPAWN_TTY:
+        return spawn_tty(&request.tty);
+    case PROCESS_CLIPBOARD_READ:
+    case PROCESS_CLIPBOARD_WRITE:
+        return clipboard_call(&request.clipboard,
+                              frame->rdi ==
+                                  PROCESS_CLIPBOARD_WRITE);
+    case PROCESS_OPEN_DOCUMENT:
+    case PROCESS_NEXT_DOCUMENT:
+        return document_call(&request.clipboard,
+                             frame->rdi ==
+                                 PROCESS_NEXT_DOCUMENT);
+    case PROCESS_FORWARD_POINTER:
+        return forward_pointer(&request.pointer);
+    case PROCESS_ENABLE_ABSOLUTE_POINTER:
+        current->absolute_pointer = 1;
+        return 0;
+    case PROCESS_TIME:
+        return clock_ms();
+    case PROCESS_WINDOW_GET:
+        if (request.window.pid || request.window.reserved)
+        {
+            return K_INVALID;
+        }
+        if (!current->window.revision ||
+            current->window.revision ==
+                request.window.revision)
+        {
+            return K_AGAIN;
+        }
+        request.window = current->window;
+        request.window.pid = 0;
+        memcpy((void *)frame->rsi,
+               &request.window,
+               sizeof(request.window));
+        return 0;
     case PROCESS_WAIT:
         status = collect_child(request.wait.pid,
                                &request.wait.result);
@@ -926,6 +1504,313 @@ static int64_t process_v1_call (
     default:
         return K_INVALID;
     }
+}
+
+static int64_t storage_call (
+    const interrupt_frame_t *frame
+)
+{
+    if (frame->rdi == STORAGE_LIST_V1)
+    {
+        storage_list_request_t request;
+        int status = user_request(&current->space,
+                                  frame->rsi,
+                                  frame->rdx,
+                                  &request,
+                                  sizeof(request),
+                                  STORAGE_API_VERSION,
+                                  VM_USER_WRITE);
+        if (status < 0 || request.reserved)
+        {
+            return status < 0 ? status : K_INVALID;
+        }
+        storage_info_t info;
+        status = storage_list(request.index, &info);
+        if (status <= 0)
+        {
+            return status;
+        }
+        request.capacity_bytes =
+            info.sectors * info.sector_size;
+        request.disk = info.disk;
+        request.partition = info.number;
+        request.kind = info.kind;
+        request.transport = info.transport;
+        request.filesystem = info.filesystem;
+        request.mode = info.mode;
+        request.sector_size = info.sector_size;
+        request.writable = info.writable;
+        request.probe_status = info.table_status;
+        memcpy(request.guid,
+               info.guid,
+               sizeof(request.guid));
+        memset(request.model, 0, sizeof(request.model));
+        strcpy(request.model, info.model);
+        memcpy((void *)frame->rsi,
+               &request,
+               sizeof(request));
+        return 1;
+    }
+    if (frame->rdi != STORAGE_AUTOMOUNT_V1)
+    {
+        return K_INVALID;
+    }
+    if (!current->storage_startup || current != foreground)
+    {
+        return K_UNSUPPORTED;
+    }
+    storage_mount_request_t request;
+    int status = user_request(&current->space,
+                              frame->rsi,
+                              frame->rdx,
+                              &request,
+                              sizeof(request),
+                              STORAGE_API_VERSION,
+                              0);
+    if (status < 0)
+    {
+        return status;
+    }
+    static const uint8_t reserved[7] = {0};
+    for (size_t i = 0; i < sizeof(reserved); i++)
+    {
+        if (request.reserved[i])
+        {
+            return K_INVALID;
+        }
+    }
+    if (request.writable > 1 ||
+        request.uuid[PARTUUID_BYTES - 1])
+    {
+        return K_INVALID;
+    }
+    return storage_mount_uuid(request.uuid,
+                              request.writable);
+}
+
+static int64_t inspect (
+    const interrupt_frame_t *frame
+)
+{
+    union
+    {
+        inspect_summary_t summary;
+        inspect_process_t process;
+        inspect_exit_t exit;
+        inspect_context_t context;
+    } request;
+    size_t size;
+    switch (frame->rdi)
+    {
+    case INSPECT_SUMMARY:
+        size = sizeof(request.summary);
+        break;
+    case INSPECT_PROCESS:
+        size = sizeof(request.process);
+        break;
+    case INSPECT_CONTEXT:
+        size = sizeof(request.context);
+        break;
+    case INSPECT_EXIT:
+        size = sizeof(request.exit);
+        break;
+    default:
+        return K_INVALID;
+    }
+    int status = user_request(&current->space,
+                              frame->rsi,
+                              frame->rdx,
+                              &request,
+                              size,
+                              INSPECT_API_VERSION,
+                              VM_USER_WRITE);
+    if (status < 0)
+    {
+        return status;
+    }
+    if (frame->rdi == INSPECT_SUMMARY)
+    {
+        inspect_summary_t summary = {
+            .header = INSPECT_REQUEST(inspect_summary_t),
+            .total_pages = pmm_total_pages(),
+            .free_pages = pmm_available_pages(),
+            .heap_used = heap_used(),
+            .heap_total = heap_total(),
+            .generation = process_generation,
+            .recent = recent_count,
+        };
+        for (unsigned i = 0; i < PROCESS_LIMIT; i++)
+        {
+            process_t *task = &processes[i];
+            summary.processes += task->state != UNUSED;
+            summary.runnable += task->state == RUNNABLE &&
+                                !task->idle_until;
+            summary.idle += task->state == RUNNABLE &&
+                            !!task->idle_until;
+            summary.surface_pages += task->surfaces.pages;
+            summary.graphics_sessions +=
+                surface_session_owner(&task->surfaces);
+        }
+        request.summary = summary;
+    }
+    else if (frame->rdi == INSPECT_PROCESS)
+    {
+        if (request.process.reserved)
+        {
+            return K_INVALID;
+        }
+        if (request.process.generation !=
+            process_generation)
+        {
+            return K_CHANGED;
+        }
+        uint64_t index = request.process.index;
+        process_t *match = 0;
+        for (unsigned i = 0; i < PROCESS_LIMIT; i++)
+        {
+            if (processes[i].state != UNUSED && !index--)
+            {
+                match = &processes[i];
+                break;
+            }
+        }
+        if (!match)
+        {
+            return 0;
+        }
+        request.process.pid = match->pid;
+        request.process.parent = match->parent;
+        request.process.owned_pages =
+            match->space.owned_pages +
+            (match->kernel_stack ? KERNEL_STACK_PAGES : 0);
+        request.process.surface_pages =
+            match->surfaces.pages;
+        request.process.state =
+            match->state == RUNNABLE
+                ? (match->idle_until ? INSPECT_IDLE
+                                     : INSPECT_RUNNABLE)
+            : match->state == EXITING ? INSPECT_EXITING
+                                      : INSPECT_EXITED;
+        request.process.terminal = !!match->tty;
+        request.process.protected_task =
+            protected_task(match);
+        memcpy(request.process.path,
+               match->executable,
+               sizeof(request.process.path));
+    }
+    else if (frame->rdi == INSPECT_CONTEXT)
+    {
+        if (request.context.generation !=
+            process_generation)
+        {
+            return K_CHANGED;
+        }
+        if (request.context.graphics_session ||
+            request.context.allocation_pages ||
+            request.context.committed_pages)
+        {
+            return K_INVALID;
+        }
+        process_t *task = live_task(request.context.pid);
+        if (!task)
+        {
+            return 0;
+        }
+        int64_t session = surface_session_get(
+            &(surface_caller_t){.surfaces = &task->surfaces,
+                                .pid = task->pid,
+                                .parent = task->parent}
+        );
+        request.context.graphics_session =
+            session > 0 ? session : 0;
+        for (unsigned i = 0; i < USER_ALLOCATIONS; i++)
+        {
+            request.context.allocation_pages +=
+                task->allocations[i].pages;
+        }
+        for (unsigned i = 0; i < SURFACE_SLOTS; i++)
+        {
+            if (task->surfaces.slots[i].committed)
+            {
+                request.context.committed_pages +=
+                    task->surfaces.slots[i].pages;
+            }
+        }
+    }
+    else
+    {
+        if (request.exit.reserved)
+        {
+            return K_INVALID;
+        }
+        if (request.exit.index >= recent_count)
+        {
+            return 0;
+        }
+        uint64_t index = request.exit.index;
+        request.exit = recent[(recent_next - 1 - index) %
+                              PROCESS_LIMIT];
+        request.exit.index = index;
+        request.exit.header = (user_request_header_t)
+            INSPECT_REQUEST(inspect_exit_t);
+    }
+    memcpy((void *)frame->rsi, &request, size);
+    return 1;
+}
+
+static int64_t admin_call (
+    const interrupt_frame_t *frame
+)
+{
+    if (frame->rdi == ADMIN_SUBMIT)
+    {
+        admin_submit_t request;
+        int status = user_request(&current->space,
+                                  frame->rsi,
+                                  frame->rdx,
+                                  &request,
+                                  sizeof(request),
+                                  ADMIN_API_VERSION,
+                                  0);
+        if (status < 0 || request.reserved)
+        {
+            return status < 0 ? status : K_INVALID;
+        }
+        int64_t id = admin_submit(current->pid,
+                                  request.action,
+                                  request.target);
+        if (id > 0)
+        {
+            current->admin_request = id;
+            current->admin_result = K_AGAIN;
+        }
+        return id;
+    }
+    if (frame->rdi != ADMIN_STATUS &&
+        frame->rdi != ADMIN_CANCEL)
+    {
+        return K_INVALID;
+    }
+    admin_status_t request;
+    int status = user_request(&current->space,
+                              frame->rsi,
+                              frame->rdx,
+                              &request,
+                              sizeof(request),
+                              ADMIN_API_VERSION,
+                              0);
+    if (status < 0)
+    {
+        return status;
+    }
+    if (!request.request ||
+        current->admin_request != request.request)
+    {
+        return K_NOENT;
+    }
+    return frame->rdi == ADMIN_CANCEL
+               ? admin_cancel(current->pid, request.request)
+               : current->admin_result;
 }
 
 int process_interrupt (
@@ -979,13 +1864,31 @@ int process_interrupt (
             process_preempt(frame);
             return 1;
         case USER_FILE_V1:
-            frame->rax = user_file_v1(&current->space,
+            frame->rax = user_file_v1(&current->io,
+                                      &current->space,
                                       frame->rdi,
                                       frame->rsi,
                                       frame->rdx);
             return 1;
         case USER_MEMORY_V1:
             frame->rax = memory_call(frame);
+            return 1;
+        case USER_STORAGE_V1:
+            frame->rax = storage_call(frame);
+            return 1;
+        case USER_ADMIN_V1:
+            frame->rax = admin_call(frame);
+            return 1;
+        case USER_INSPECT_V1:
+            frame->rax = inspect(frame);
+            return 1;
+        case USER_TTY_V1:
+            frame->rax = tty_call(&current->space,
+                                  current->pid,
+                                  current->tty,
+                                  frame->rdi,
+                                  frame->rsi,
+                                  frame->rdx);
             return 1;
         case USER_PROCESS_V1:
             frame->rax = process_v1_call(frame);
@@ -1023,6 +1926,18 @@ int process_interrupt (
             }
             return 1;
         default:
+            if (current->tty &&
+                frame->rax >= USER_TERMINAL_STATE &&
+                frame->rax <= USER_TERMINAL_KEY)
+            {
+                frame->rax = tty_legacy(current->tty,
+                                        &current->space,
+                                        frame->rax,
+                                        frame->rdi,
+                                        frame->rsi,
+                                        frame->rdx);
+                return 1;
+            }
             if (frame->rax >= USER_TERMINAL_ALTERNATE &&
                 frame->rax <= USER_TERMINAL_KEY &&
                 current != foreground)

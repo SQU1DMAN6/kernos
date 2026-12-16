@@ -90,8 +90,11 @@ static int same_ascii_name (
     return *a == *b;
 }
 
-static int temporary (
-    const char *path, char out[FS_MAX_PATH], int open_file
+static int temporary_ext (
+    const char *path,
+    char out[FS_MAX_PATH],
+    int open_file,
+    const char *extension
 )
 {
     static unsigned next;
@@ -101,6 +104,7 @@ static int temporary (
         if (path[i] == '/')
             prefix = i + 1;
     char name[] = "KRN00000.TMP";
+    memcpy(name + 9, extension, 3);
     if (prefix + sizeof(name) > FS_MAX_PATH)
         return K_PATH;
     memcpy(out, path, prefix);
@@ -130,6 +134,13 @@ static int temporary (
         }
     }
     return K_NOSPACE;
+}
+
+static int temporary (
+    const char *path, char out[FS_MAX_PATH], int open_file
+)
+{
+    return temporary_ext(path, out, open_file, "TMP");
 }
 
 static void clean_temporary (
@@ -317,6 +328,11 @@ int file_remove (
         return status;
     if (protects_directory(source))
         return K_BUSY;
+    status = vfs_check_remove_tree(source);
+    if (status < 0)
+    {
+        return status;
+    }
     fs_info_t info;
     status = sys_stat(source, &info);
     if (status < 0)
@@ -363,6 +379,301 @@ int file_move (
     return status;
 }
 
+static int destination_status (
+    const char *path, int replace, int *exists
+)
+{
+    fs_info_t info;
+    int status = sys_stat(path, &info);
+    *exists = status == 0;
+    if (!*exists)
+    {
+        return status == K_NOENT ? 0 : status;
+    }
+    if (info.type != FS_FILE)
+    {
+        return K_ISDIR;
+    }
+    if (info.readonly)
+    {
+        return K_READONLY;
+    }
+    return replace ? 0 : K_EXISTS;
+}
+
+int file_stage_begin (
+    file_stage_t *stage,
+    const char *path,
+    int replace,
+    uint64_t expected_revision
+)
+{
+    if (stage->active)
+    {
+        return K_BUSY;
+    }
+    uint64_t revision;
+    int status = vfs_revision(path, &revision);
+    if (status < 0 || (expected_revision &&
+                       expected_revision != revision))
+    {
+        return status < 0 ? status : K_CHANGED;
+    }
+    int exists;
+    status = destination_status(path, replace, &exists);
+    if (status < 0)
+    {
+        return status;
+    }
+    status = temporary(path, stage->temporary, 1);
+    if (status < 0)
+    {
+        return status;
+    }
+    stage->descriptor = status;
+    stage->active = 1;
+    stage->replace = replace;
+    strcpy(stage->destination, path);
+    return vfs_revision(path, &stage->revision);
+}
+
+static int check_revision (
+    const file_stage_t *stage
+)
+{
+    uint64_t revision;
+    int status =
+        vfs_revision(stage->destination, &revision);
+    if (status < 0)
+    {
+        return status;
+    }
+    return revision == stage->revision ? 0 : K_CHANGED;
+}
+
+int64_t file_stage_append (
+    file_stage_t *stage, const void *data, size_t size
+)
+{
+    if (!stage->active)
+    {
+        return K_INVALID;
+    }
+    int status = check_revision(stage);
+    if (status < 0)
+    {
+        return status;
+    }
+    int64_t count =
+        sys_write(stage->descriptor, data, size);
+    if (count != (int64_t)size)
+    {
+        return count < 0 ? count : K_IO;
+    }
+    status =
+        vfs_revision(stage->destination, &stage->revision);
+    return status < 0 ? status : count;
+}
+
+int file_stage_abort (
+    file_stage_t *stage, file_issue_t *issue
+)
+{
+    if (!stage->active)
+    {
+        return K_INVALID;
+    }
+    stage->active = 0;
+    int status = sys_close(stage->descriptor);
+    clean_temporary(stage->temporary, issue);
+    return status < 0 ? status : issue->path[0] ? K_IO : 0;
+}
+
+static int write_text (
+    int fd, const char *text
+)
+{
+    size_t length = strlen(text);
+    int64_t written = sys_write(fd, text, length);
+    return written < 0                 ? written
+           : (size_t)written == length ? 0
+                                       : K_IO;
+}
+
+static int close_written (
+    int fd, int status
+)
+{
+    int closed = sys_close(fd);
+    return status ? status : closed;
+}
+
+static int write_recovery (
+    const file_stage_t *stage,
+    const char *backup,
+    char record[FS_MAX_PATH],
+    file_issue_t *issue
+)
+{
+    int fd =
+        temporary_ext(stage->destination, record, 1, "REC");
+    if (fd < 0)
+    {
+        return fd;
+    }
+    const char *lines[] = {
+        stage->destination, stage->temporary, backup};
+    int status = write_text(fd, "KERNOS-REPLACE-1\n");
+    for (size_t i = 0;
+         !status && i < sizeof(lines) / sizeof(*lines);
+         i++)
+    {
+        const char *local = lines[i];
+        if (*local)
+        {
+            while (*local != ':')
+            {
+                local++;
+            }
+            local++;
+        }
+        status = write_text(fd, local);
+        if (!status)
+        {
+            status = write_text(fd, "\n");
+        }
+    }
+    status = close_written(fd, status);
+    if (status < 0)
+    {
+        clean_temporary(record, issue);
+    }
+    return status;
+}
+
+static int mark_published (
+    const char *record
+)
+{
+    int fd = sys_open(record, VFS_WRITE | VFS_APPEND);
+    return fd < 0 ? fd
+                  : close_written(
+                        fd, write_text(fd, "published\n")
+                    );
+}
+
+int file_stage_commit (
+    file_stage_t *stage, file_issue_t *issue
+)
+{
+    if (!stage->active)
+    {
+        return K_INVALID;
+    }
+    int status = check_revision(stage);
+    if (status < 0)
+    {
+        file_stage_abort(stage, issue);
+        return status;
+    }
+    stage->active = 0;
+    status = sys_close(stage->descriptor);
+    if (!status)
+    {
+        status = sys_sync_path(stage->temporary);
+    }
+    int exists = 0;
+    if (!status)
+    {
+        status = destination_status(stage->destination,
+                                    stage->replace,
+                                    &exists);
+    }
+    char backup[FS_MAX_PATH] = {0};
+    char record[FS_MAX_PATH] = {0};
+    if (!status && exists)
+    {
+        status = temporary(stage->destination, backup, 0);
+    }
+    if (!status && stage->record_recovery)
+    {
+        status =
+            write_recovery(stage, backup, record, issue);
+    }
+    if (status < 0)
+    {
+        clean_temporary(stage->temporary, issue);
+        return status;
+    }
+
+    status =
+        exists ? sys_rename(stage->destination, backup) : 0;
+    if (status < 0)
+    {
+        if (record[0])
+        {
+            strcpy(issue->path, record);
+        }
+        else
+        {
+            clean_temporary(stage->temporary, issue);
+        }
+        return status;
+    }
+    status =
+        sys_rename(stage->temporary, stage->destination);
+    if (status < 0)
+    {
+        if (record[0])
+        {
+            strcpy(issue->path, record);
+        }
+        else if (exists &&
+                 sys_rename(backup, stage->destination) < 0)
+        {
+            strcpy(issue->path, backup);
+        }
+        else
+        {
+            clean_temporary(stage->temporary, issue);
+        }
+        return status;
+    }
+    status = sys_sync_path(stage->destination);
+    if (!status && record[0])
+    {
+        status = mark_published(record);
+    }
+    if (status < 0)
+    {
+        if (record[0] || exists)
+        {
+            strcpy(issue->path,
+                   record[0] ? record : backup);
+        }
+        return status;
+    }
+    if (exists)
+    {
+        clean_temporary(backup, issue);
+        if (!issue->path[0] &&
+            sys_sync_path(stage->destination) < 0)
+        {
+            strcpy(issue->path, backup);
+        }
+    }
+    if (record[0] && !issue->path[0])
+    {
+        clean_temporary(record, issue);
+        if (!issue->path[0] &&
+            sys_sync_path(stage->destination) < 0)
+        {
+            strcpy(issue->path, record);
+        }
+    }
+    return 0;
+}
+
 int file_save (
     const char *path,
     const void *data,
@@ -371,66 +682,17 @@ int file_save (
     file_issue_t *issue
 )
 {
-    fs_info_t info;
-    int status = sys_stat(path, &info);
-    int exists = status == 0;
-    if (!exists && status != K_NOENT)
-        return status;
-    if (exists)
-    {
-        if (info.type != FS_FILE)
-            return K_ISDIR;
-        if (info.readonly)
-            return K_READONLY;
-        if (!replace)
-            return K_EXISTS;
-    }
-
-    char stage[FS_MAX_PATH], backup[FS_MAX_PATH];
-    int fd = temporary(path, stage, 1);
-    if (fd < 0)
-        return fd;
-    int64_t written = sys_write(fd, data, size);
-    status = sys_close(fd);
-    if (written != (int64_t)size)
-        status = written < 0 ? written : K_IO;
-    if (!status)
-        status = sys_sync_path(stage);
-    if (!status && exists)
-    {
-        status = temporary(path, backup, 0);
-        if (!status)
-            status = sys_rename(path, backup);
-    }
+    file_stage_t stage = {0};
+    int status = file_stage_begin(&stage, path, replace, 0);
     if (status < 0)
     {
-        clean_temporary(stage, issue);
         return status;
     }
-
-    status = sys_rename(stage, path);
-    if (status < 0)
+    int64_t written = file_stage_append(&stage, data, size);
+    if (written < 0)
     {
-        if (exists && sys_rename(backup, path) < 0)
-            strcpy(issue->path, backup);
-        else
-            clean_temporary(stage, issue);
-        return status;
+        file_stage_abort(&stage, issue);
+        return written;
     }
-    status = sys_sync_path(path);
-    if (status < 0)
-    {
-        if (exists)
-            strcpy(issue->path, backup);
-        return status;
-    }
-    if (exists)
-    {
-        clean_temporary(backup, issue);
-        // The replacement is already durable. Report a
-        // cleanup failure separately.
-        if (!issue->path[0] && sys_sync_path(path) < 0)
-            strcpy(issue->path, backup);
-    }
-    return 0;
+    return file_stage_commit(&stage, issue);
 }

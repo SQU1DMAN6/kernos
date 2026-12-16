@@ -297,6 +297,15 @@ static int sata_flush (
     return issue(disk, disk->flush_command, 0, 0, 0, 0);
 }
 
+static int sata_present (
+    void *context
+)
+{
+    sata_t *disk = context;
+    unsigned link = get(disk->regs, PXSSTS) & 15;
+    return link != 0 && link != 15;
+}
+
 static int identify (
     sata_t *disk
 )
@@ -328,6 +337,7 @@ static int identify (
         .context = disk,
         .sectors = sectors,
         .sector_size = bytes,
+        .present = sata_present,
         .writable = (features & ((1 << 12) | (1 << 13)))};
     for (unsigned i = 0; i < 40; i++)
     {

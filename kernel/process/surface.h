@@ -33,6 +33,7 @@ int64_t surface_v1_call (const surface_caller_t *caller,
                          uintptr_t address,
                          size_t size);
 int64_t surface_new_handle (void);
+void surface_restore_output (void);
 void surface_release_display (process_surfaces_t *owner);
 
 int64_t surface_call (process_surfaces_t *surfaces,

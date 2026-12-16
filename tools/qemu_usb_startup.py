@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import time
 
-from qemu_pointer import fifo_pair
+from qemu_pointer import check_storage, fifo_pair, storage_options
 from qemu_093 import RecordedVM, dump
 from qemu_boot import ROOT, assert_boot, extract_iso, staged_iso, wait_for
 
@@ -45,7 +45,7 @@ def test_startup(vm, profile):
         vm.assert_text("[ INPUT ] I2C touchpad: disabled by boot option")
 
 
-def run(output, image, binary, profile):
+def run(output, image, binary, profile, transport=None):
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="kernos-startup-") as directory:
         temp = Path(directory)
@@ -58,7 +58,7 @@ def run(output, image, binary, profile):
             iso = staged_iso(temp, kernel, lambda _: grub.replace(
                 "kernos runtime", f"kernos runtime {flags}", 1), runtime=runtime)
 
-        extra = list(TOWER)
+        extra = list(TOWER) + storage_options(temp, transport)
         serial = temp / "receiver"
         if profile != "no-keyboard":
             fifo_pair(serial)
@@ -69,6 +69,7 @@ def run(output, image, binary, profile):
             dump(output / "qemu-args.json", vm.process.args)
             if profile == "no-keyboard":
                 test_startup(vm, profile)
+                check_storage(vm, transport)
             else:
                 with (output / "receiver.log").open("w") as log, subprocess.Popen(
                         [binary, f"{serial}.out", f"{serial}.in", "unifying"],
@@ -98,9 +99,32 @@ def run(output, image, binary, profile):
                         assert "[ FATAL ]" not in log_text and "[ FAULT ]" not in log_text
                         assert log_text.index("Unifying paired input ready") < log_text.index(
                             "[ BOOT ] Shell prompt drawn"), "Unifying input was not ready at first prompt"
+                        send("key 2 0")
+                        send("detach")
+                        wait_for(lambda: "pointer disconnected" in vm.log())
+                        send("attach")
+                        wait_for(lambda: vm.log().count("Unifying paired input ready") == 2)
+                        wait_for(lambda: "Keyboard endpoint receiving" in
+                                 (output / "receiver.log").read_text().rsplit(
+                                     "Receiver connected", 1)[-1])
+                        for usage in (8, 6, 11, 18, 44, 21, 8, 6, 18, 17, 17, 8, 6, 23, 40):
+                            send(f"key 0 {usage}")
+                            send("key 0 0")
+                        vm.assert_text("reconnect")
+                        vm.screenshot("unifying-reconnected-held-key")
+                        if transport:
+                            controller = "[ NVME ] Controller ready" if transport == "nvme" else "[ SATA ]"
+                            assert controller in vm.log(), vm.log()
+                            for usage in (15, 22, 7, 12, 22, 14, 40):
+                                send(f"key 0 {usage}")
+                                send("key 0 0")
+                            vm.assert_text("0  NVME0  FAT32" if transport == "nvme"
+                                           else "0  SATA0  FAT32")
+                            vm.screenshot(f"{transport}-profile-storage")
                     finally:
                         dump(output / "receiver-inputs.json", packets)
-                        fixture.stdin.close()
+                        if fixture.poll() is None:
+                            fixture.stdin.close()
                         assert fixture.wait(timeout=5) == 0
         for scratch in ("screen.ppm", "vars.fd"):
             (output / scratch).unlink(missing_ok=True)
@@ -111,6 +135,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--iso", type=Path, default=ROOT / "kernos.iso")
+    parser.add_argument("--storage", choices=("nvme", "ahci"))
     parser.add_argument("--case", action="append", choices=PROFILES)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="kernos-startup-fixture-") as directory:
@@ -121,4 +146,4 @@ if __name__ == "__main__":
                         ROOT / "tools/usb_receiver_fixture.c", "-o", binary,
                         *shlex.split(flags)], check=True)
         for profile in args.case or PROFILES:
-            run(args.output / profile, args.iso.resolve(), binary, profile)
+            run(args.output / profile, args.iso.resolve(), binary, profile, args.storage)

@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Palette
+Exec=Palette.elf
+Icon=palette
+Categories=Utility;
+Comment=Inspect Scallop colours

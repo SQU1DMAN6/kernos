@@ -14,6 +14,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 from qemu_boot import ROOT, assert_boot, extract_iso, staged_iso, wait_for
 from qemu_093 import RecordedVM, colour, dump
+from storage_image import prepare
 from qemu_094 import ACTIVE, BG, GREEN, PAD, button, exit_desktop, launch, open_desktop
 
 
@@ -21,12 +22,32 @@ def keyboard_options():
     return ["-device", "qemu-xhci,id=inputs", "-device", "usb-kbd,bus=inputs.0"]
 
 
+def storage_options(work, transport):
+    if not transport:
+        return []
+    _, disk = prepare(work / "storage")
+    options = ["-drive", f"if=none,id=profile_disk,format=raw,file={disk}"]
+    if transport == "nvme":
+        return options + ["-device", "nvme,bus=pcie.0,drive=profile_disk,serial=KERNOSPROFILE"]
+    return options + ["-device", "ich9-ahci,id=profile_ahci,bus=pcie.0",
+                      "-device", "ide-hd,drive=profile_disk,bus=profile_ahci.0"]
+
+
+def check_storage(vm, transport):
+    if transport:
+        controller = "[ NVME ] Controller ready" if transport == "nvme" else "[ SATA ]"
+        assert controller in vm.log(), vm.log()
+        vm.command("lsdisk")
+        vm.assert_text("0  NVME0  FAT32" if transport == "nvme" else "0  SATA0  FAT32")
+        vm.screenshot(f"{transport}-profile-storage")
+
+
 def fifo_pair(path):
     os.mkfifo(f"{path}.in")
     os.mkfifo(f"{path}.out")
 
 
-def run(output, efi, digitiser=False):
+def run(output, efi, digitiser=False, transport=None):
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="kernos-i2c-") as directory:
         scratch = Path(directory)
@@ -39,7 +60,7 @@ def run(output, efi, digitiser=False):
         (output / "fixture-iso.log").write_bytes((scratch / "iso.log").read_bytes())
         serial = scratch / "com2"
         fifo_pair(serial)
-        extra = ["-serial", f"pipe:{serial}"]
+        extra = ["-serial", f"pipe:{serial}"] + storage_options(scratch, transport)
         if efi:
             extra += keyboard_options()
         with RecordedVM(output, iso, efi=efi, memory="256M" if efi else "64M",
@@ -51,6 +72,8 @@ def run(output, efi, digitiser=False):
                 wait_for(lambda: "boot keyboard ready" in vm.log())
             mode = "digitiser" if digitiser else "relative"
             assert f"SYNA3132 {mode} pointer ready" in vm.log(), vm.log()
+            check_storage(vm, transport)
+            (output / "topology.txt").write_text(vm.monitor("info qtree"))
             injected = []
             with open(f"{serial}.in", "wb", buffering=0) as source:
 
@@ -133,7 +156,7 @@ def run(output, efi, digitiser=False):
     print(output.name + " passed", flush=True)
 
 
-def receiver(output, profile):
+def receiver(output, profile, transport=None):
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="kernos-receiver-") as directory:
         scratch = Path(directory)
@@ -145,7 +168,8 @@ def receiver(output, profile):
                         ROOT / "tools/usb_receiver_fixture.c", "-o", binary,
                         *shlex.split(flags)], check=True)
         fifo_pair(serial)
-        args = keyboard_options() + ["-chardev", f"pipe,id=receiver,path={serial}"]
+        args = (keyboard_options() + storage_options(scratch, transport) +
+                ["-chardev", f"pipe,id=receiver,path={serial}"])
         if profile == "receiver":
             args += ["-device", "usb-mouse,bus=inputs.0,port=2"]
         if profile == "unifying":
@@ -158,6 +182,7 @@ def receiver(output, profile):
             dump(output / "qemu-args.json", vm.process.args)
             assert_boot(vm)
             wait_for(lambda: "boot keyboard ready" in vm.log())
+            check_storage(vm, transport)
             tree = vm.monitor("info qtree")
             (output / "usb-topology.txt").write_text(tree)
             prefix = tree.split('dev: usb-storage, id "install"')[0]
@@ -331,13 +356,15 @@ def absent_keyboard(output):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--storage", choices=("nvme", "ahci"))
     parser.add_argument("--case", action="append", choices=("seabios", "ovmf", "digitiser", "receiver", "unifying", "report-keyboard", "no-keyboard"))
     args = parser.parse_args()
     for case in args.case or ("seabios", "ovmf", "digitiser", "receiver", "unifying", "report-keyboard", "no-keyboard"):
         output = args.output.resolve() / case
         if case in ("receiver", "unifying", "report-keyboard"):
-            receiver(output, case)
+            receiver(output, case, args.storage)
         elif case == "no-keyboard":
             absent_keyboard(output)
         else:
-            run(output, case != "seabios", digitiser=case == "digitiser")
+            run(output, case != "seabios", digitiser=case == "digitiser",
+                transport=args.storage)

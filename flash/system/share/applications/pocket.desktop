@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Pocket
+Exec=pocket.elf
+Icon=folder
+Categories=Utility;
+Comment=Browse and manage files

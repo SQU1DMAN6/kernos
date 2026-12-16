@@ -1,6 +1,7 @@
 #include "io.h"
 #include "../include/exec_path.h"
 #include "../include/file_api.h"
+#include "../include/serial.h"
 #include "../include/status.h"
 #include "../include/string.h"
 #include "../include/terminal.h"
@@ -367,15 +368,345 @@ void user_io_close (
     {
         terminal_alternate(0);
     }
+    if (io->stage.active)
+    {
+        file_issue_t issue = {0};
+        file_stage_abort(&io->stage, &issue);
+        if (issue.path[0])
+        {
+            serial_write_string("[ FILE ] Retained stage ");
+            serial_write_string(issue.path);
+            serial_write_char('\n');
+        }
+    }
 }
 
-int64_t user_file_v1 (
+static int64_t data_request (
+    user_io_t *io,
     const vm_space_t *space,
     uint64_t operation,
     uintptr_t address,
     size_t size
 )
 {
+    file_data_request_t request;
+    int status = user_request(space,
+                              address,
+                              size,
+                              &request,
+                              sizeof(request),
+                              FILE_API_VERSION,
+                              0);
+    if (status < 0)
+    {
+        return status;
+    }
+    if (request.size > PAGE_SIZE ||
+        !user_buffer(space,
+                     request.address,
+                     request.size,
+                     operation == FILE_READ_AT
+                         ? VM_USER_WRITE
+                         : 0))
+    {
+        return K_RANGE;
+    }
+    if (operation == FILE_STAGE_APPEND)
+    {
+        if (request.handle || request.offset)
+        {
+            return K_INVALID;
+        }
+        return file_stage_append(
+            &io->stage,
+            (const void *)request.address,
+            request.size
+        );
+    }
+    int *slot = file_slot(io, request.handle);
+    if (!slot || request.offset > UINT64_MAX - request.size)
+    {
+        return K_INVALID;
+    }
+    return vfs_read_at(*slot - 1,
+                       request.offset,
+                       (void *)request.address,
+                       request.size);
+}
+
+static int64_t stage_request (
+    user_io_t *io,
+    const vm_space_t *space,
+    uint64_t operation,
+    uintptr_t address,
+    size_t size
+)
+{
+    file_stage_request_t request;
+    int status = user_request(space,
+                              address,
+                              size,
+                              &request,
+                              sizeof(request),
+                              FILE_API_VERSION,
+                              0);
+    if (status < 0 || request.reserved ||
+        request.replace > 1)
+    {
+        return status < 0 ? status : K_INVALID;
+    }
+    if (operation == FILE_STAGE_BEGIN)
+    {
+        char path[FS_MAX_PATH], canonical[FS_MAX_PATH];
+        status = user_copy_path(space, request.path, path);
+        if (!status)
+        {
+            status = sys_path(path, canonical, 1);
+        }
+        if (!status)
+        {
+            status =
+                file_stage_begin(&io->stage,
+                                 canonical,
+                                 request.replace,
+                                 request.expected_revision);
+        }
+        if (!status)
+        {
+            uint32_t volume;
+            io->stage.record_recovery =
+                vfs_volume(canonical, &volume) == 0 &&
+                volume != VFS_RAM;
+        }
+        return status;
+    }
+    if (request.expected_revision || request.replace ||
+        !user_buffer(space,
+                     request.path,
+                     sizeof(file_issue_t),
+                     VM_USER_WRITE))
+    {
+        return K_INVALID;
+    }
+    file_issue_t issue = {0};
+    status = operation == FILE_STAGE_COMMIT
+                 ? file_stage_commit(&io->stage, &issue)
+                 : file_stage_abort(&io->stage, &issue);
+    memcpy((void *)request.path, &issue, sizeof(issue));
+    return status;
+}
+
+static int64_t path_request (
+    const vm_space_t *space,
+    uint64_t operation,
+    uintptr_t address,
+    size_t size
+)
+{
+    file_path_request_t request;
+    int status = user_request(space,
+                              address,
+                              size,
+                              &request,
+                              sizeof(request),
+                              FILE_API_VERSION,
+                              0);
+    if (status < 0)
+    {
+        return status;
+    }
+    if (operation != FILE_RENAME &&
+        operation != FILE_FIND_EXECUTABLE &&
+        request.destination)
+    {
+        return K_INVALID;
+    }
+    char path[FS_MAX_PATH];
+    status = user_copy_path(space, request.path, path);
+    if (status < 0)
+    {
+        return status;
+    }
+    switch (operation)
+    {
+    case FILE_CREATE:
+        return sys_create(path);
+    case FILE_MKDIR:
+        return sys_mkdir(path);
+    case FILE_DELETE:
+        return sys_delete(path);
+    case FILE_RMDIR:
+        return sys_rmdir(path);
+    case FILE_REMOVE_TREE:
+    {
+        file_issue_t issue = {0};
+        return file_remove(path, 1, &issue);
+    }
+    case FILE_RENAME:
+    {
+        char destination[FS_MAX_PATH];
+        status = user_copy_path(space,
+                                request.destination,
+                                destination);
+        return status < 0 ? status
+                          : sys_rename(path, destination);
+    }
+    case FILE_FIND_EXECUTABLE:
+    {
+        if (!user_buffer(space,
+                         request.destination,
+                         FS_MAX_PATH,
+                         VM_USER_WRITE))
+        {
+            return K_RANGE;
+        }
+        char candidate[FS_MAX_PATH];
+        status = exec_find_program(path, candidate, 0);
+        if (!status)
+        {
+            memcpy((void *)request.destination,
+                   candidate,
+                   strlen(candidate) + 1);
+        }
+        return status;
+    }
+    default:
+        return K_INVALID;
+    }
+}
+
+int64_t user_file_v1 (
+    user_io_t *io,
+    const vm_space_t *space,
+    uint64_t operation,
+    uintptr_t address,
+    size_t size
+)
+{
+    switch (operation)
+    {
+    case FILE_READ_AT:
+    case FILE_STAGE_APPEND:
+        return data_request(
+            io, space, operation, address, size
+        );
+    case FILE_STAGE_BEGIN:
+    case FILE_STAGE_COMMIT:
+    case FILE_STAGE_ABORT:
+        return stage_request(
+            io, space, operation, address, size
+        );
+    case FILE_CREATE:
+    case FILE_MKDIR:
+    case FILE_DELETE:
+    case FILE_RMDIR:
+    case FILE_RENAME:
+    case FILE_REMOVE_TREE:
+    case FILE_FIND_EXECUTABLE:
+        return path_request(
+            space, operation, address, size
+        );
+    case FILE_MOVE_VERIFIED_DELETE:
+    case FILE_MOVE_VERIFIED_TREE:
+    {
+        file_move_verified_t request;
+        int status = user_request(space,
+                                  address,
+                                  size,
+                                  &request,
+                                  sizeof(request),
+                                  FILE_API_VERSION,
+                                  0);
+        if (status < 0)
+        {
+            return status;
+        }
+        char input[FS_MAX_PATH], source[FS_MAX_PATH],
+            destination[FS_MAX_PATH];
+        status =
+            user_copy_path(space, request.source, input);
+        if (!status)
+        {
+            status = sys_path(input, source, 0);
+        }
+        if (!status)
+        {
+            status = user_copy_path(space,
+                                    request.destination,
+                                    input);
+        }
+        if (!status)
+        {
+            status = sys_path(input, destination, 0);
+        }
+        if (status < 0 || strcmp(source, destination))
+        {
+            return status < 0 ? status : K_INVALID;
+        }
+        uint64_t source_revision, destination_revision;
+        status = vfs_revision(source, &source_revision);
+        if (!status)
+        {
+            status = vfs_revision(destination,
+                                  &destination_revision);
+        }
+        if (status < 0)
+        {
+            return status;
+        }
+        if (source_revision != request.source_revision ||
+            destination_revision !=
+                request.destination_revision)
+        {
+            return K_CHANGED;
+        }
+        if (operation == FILE_MOVE_VERIFIED_TREE)
+        {
+            uint32_t from, to;
+            if (vfs_volume(source, &from) ||
+                vfs_volume(destination, &to) || from == to)
+            {
+                return K_INVALID;
+            }
+            file_issue_t issue = {0};
+            return file_remove(source, 1, &issue);
+        }
+        return sys_delete(source);
+    }
+    case FILE_REVISION:
+    {
+        file_revision_request_t request;
+        int status = user_request(space,
+                                  address,
+                                  size,
+                                  &request,
+                                  sizeof(request),
+                                  FILE_API_VERSION,
+                                  VM_USER_WRITE);
+        if (status < 0)
+        {
+            return status;
+        }
+        char path[FS_MAX_PATH], canonical[FS_MAX_PATH];
+        status = user_copy_path(space, request.path, path);
+        if (!status)
+        {
+            status = sys_path(path, canonical, 1);
+        }
+        if (!status)
+        {
+            status =
+                vfs_revision(canonical, &request.revision);
+        }
+        if (!status)
+        {
+            memcpy((void *)address,
+                   &request,
+                   sizeof(request));
+        }
+        return status;
+    }
+    }
     if (operation == FILE_PATH_SNAPSHOT)
     {
         file_path_snapshot_t request;

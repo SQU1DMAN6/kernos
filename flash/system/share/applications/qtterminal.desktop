@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Terminal
+Exec=qtterminal.elf
+Icon=terminal
+Categories=System;Terminal;
+Comment=Run independent command sessions

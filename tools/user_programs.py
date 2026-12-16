@@ -21,7 +21,8 @@ def parts(path):
 
 
 def programs(manifest):
-    result = tomllib.loads(manifest.read_text())["programs"]
+    document = tomllib.loads(manifest.read_text())
+    result = document["programs"]
     if not isinstance(result, dict):
         raise ValueError("Expected a [programs] table")
     names = set()
@@ -45,7 +46,14 @@ def programs(manifest):
             parts(source)
             if not source.endswith(".c"):
                 raise ValueError(f"Expected a C source: {source}")
-    return result
+    aliases = document.get("aliases", {})
+    if not isinstance(aliases, dict):
+        raise ValueError("Expected an [aliases] table")
+    for alias, source in aliases.items():
+        if (parts(alias)[0] == "boot" or not alias.endswith(".elf") or
+                alias in result or not isinstance(source, str) or source not in result):
+            raise ValueError(f"Invalid program alias {alias!r}")
+    return result, aliases
 
 
 def make_rules(output, entries):
@@ -76,8 +84,8 @@ def install(flash, binaries, ledger, entries):
                 raise ValueError(f"Generated path traverses a symlink: {path}")
         if target not in previous and path.exists():
             raise ValueError(f"Program destination is already in flash/: {target}")
-    for target in entries:
-        source = binaries / Path(target).name
+    for target, program in entries.items():
+        source = binaries / Path(program).name
         if not source.is_file() or not source.stat().st_size:
             raise ValueError(f"Missing or empty program: {source}")
 
@@ -85,8 +93,8 @@ def install(flash, binaries, ledger, entries):
     ledger.write_text(
         "".join(path + "\n" for path in sorted(previous | entries.keys()))
     )
-    for target in entries:
-        source = binaries / Path(target).name
+    for target, program in entries.items():
+        source = binaries / Path(program).name
         destination = flash / target
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, destination)
@@ -98,6 +106,14 @@ def install(flash, binaries, ledger, entries):
             parent.rmdir()
             parent = parent.parent
     ledger.write_text("".join(path + "\n" for path in sorted(entries)))
+    applications = flash / "system/share/applications"
+    if applications.is_dir():
+        registry = applications / ".registry"
+        if registry.is_symlink():
+            raise ValueError(f"Desktop registry traverses a symlink: {registry}")
+        names = sorted(path.name for path in applications.glob("*.desktop")
+                       if path.is_file())
+        registry.write_text("".join(name + "\n" for name in names))
 
 
 def main():
@@ -111,11 +127,12 @@ def main():
     flash.add_argument("binaries", type=Path)
     flash.add_argument("ledger", type=Path)
     args = parser.parse_args()
-    entries = programs(args.manifest)
+    entries, aliases = programs(args.manifest)
     if args.action == "make":
         make_rules(args.output, entries)
     else:
-        install(args.flash, args.binaries, args.ledger, entries)
+        install(args.flash, args.binaries, args.ledger,
+                {target: target for target in entries} | aliases)
 
 
 if __name__ == "__main__":

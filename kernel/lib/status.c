@@ -42,6 +42,15 @@ const char *sys_error (
         return "Cannot rename across filesystems";
     case K_AGAIN:
         return "No input available";
+    case K_AMBIGUOUS:
+        return "Duplicate partition UUID";
+    case K_CHANGED:
+        return "Volume changed since the file was "
+               "inspected";
+    case K_DENIED:
+        return "Access denied";
+    case K_CANCELLED:
+        return "Operation cancelled";
     default:
         return "Unknown error";
     }

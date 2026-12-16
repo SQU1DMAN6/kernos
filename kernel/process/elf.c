@@ -320,8 +320,18 @@ static int build_stack (
     return 0;
 }
 
+typedef enum
+{
+    LAUNCH_CHILD,
+    LAUNCH_FOREGROUND,
+    LAUNCH_STORAGE_STARTUP
+} launch_mode_t;
+
 static int64_t launch (
-    const char *path, int argc, char *const argv[], int wait
+    const char *path,
+    int argc,
+    char *const argv[],
+    launch_mode_t mode
 )
 {
     if (!vm_nx_supported())
@@ -384,10 +394,11 @@ static int64_t launch (
         serial_write_string(canonical);
         serial_write_char('\n');
         process_result_t result;
-        if (!wait)
+        if (mode == LAUNCH_CHILD)
         {
-            int64_t pid =
-                process_spawn(&space, header.entry, stack);
+            int64_t pid = process_spawn_elf(
+                &space, header.entry, stack, canonical
+            );
             if (pid > 0)
             {
                 return pid;
@@ -396,9 +407,17 @@ static int64_t launch (
         }
         else
         {
-            status = process_enter(
-                &space, header.entry, stack, &result
-            );
+            status =
+                mode == LAUNCH_STORAGE_STARTUP
+                    ? process_enter_storage(&space,
+                                            header.entry,
+                                            stack,
+                                            &result)
+                    : process_enter_elf(&space,
+                                        header.entry,
+                                        stack,
+                                        &result,
+                                        canonical);
         }
         if (!status && result.faulted)
         {
@@ -438,7 +457,18 @@ int elf_run (
     const char *path, int argc, char *const argv[]
 )
 {
-    return (int)launch(path, argc, argv, 1);
+    return (int)launch(path, argc, argv, LAUNCH_FOREGROUND);
+}
+
+int elf_run_storage_startup (
+    void
+)
+{
+    char path[] = "RAM:/system/bin/storage-init.elf";
+    char *args[] = {path};
+    return (int)launch(
+        path, 1, args, LAUNCH_STORAGE_STARTUP
+    );
 }
 
 int64_t elf_spawn (
@@ -446,12 +476,12 @@ int64_t elf_spawn (
 )
 {
     char *args[] = {(char *)path};
-    return launch(path, 1, args, 0);
+    return launch(path, 1, args, LAUNCH_CHILD);
 }
 
 int64_t elf_spawn_args (
     const char *path, int argc, char *const argv[]
 )
 {
-    return launch(path, argc, argv, 0);
+    return launch(path, argc, argv, LAUNCH_CHILD);
 }

@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=QPad
+Exec=qpad.elf
+Icon=editor
+Categories=Utility;
+Comment=Edit text, hexadecimal bytes and individual bits

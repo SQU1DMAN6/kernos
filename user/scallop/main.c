@@ -1,5 +1,6 @@
 #include "../../kernel/include/status.h"
 #include "../../kernel/include/string.h"
+#include "../lib/config.h"
 #include "../lib/process.h"
 #include "desktop.h"
 
@@ -105,7 +106,11 @@ static void message (
 )
 {
     d->message = text;
-    damage(d, (rect_t){0, 0, d->canvas.width, PANEL});
+    damage(d,
+           (rect_t){0,
+                    0,
+                    d->canvas.width,
+                    ui_px(d, d->appearance.panel)});
 }
 
 static void resize (
@@ -113,12 +118,36 @@ static void resize (
 )
 {
     damage(d, w->frame);
-    f.w = clamp(f.w, 112, d->canvas.width);
-    f.h = clamp(f.h, 72, d->canvas.height - PANEL);
+    f.w = clamp(f.w, ui_px(d, 112), d->canvas.width);
+    f.h = clamp(f.h,
+                ui_px(d, 72),
+                d->canvas.height -
+                    ui_px(d, d->appearance.panel));
     f.x = clamp(f.x, 0, d->canvas.width - f.w);
-    f.y = clamp(f.y, PANEL, d->canvas.height - f.h);
+    f.y = clamp(f.y,
+                ui_px(d, d->appearance.panel),
+                d->canvas.height - f.h);
     w->frame = f;
     damage(d, f);
+    const process_window_request_t geometry = {
+        .header = PROCESS_REQUEST(process_window_request_t),
+        .pid = w->pid,
+        .display_width = d->canvas.width,
+        .display_height = d->canvas.height,
+        .logical_width = d->canvas.width * 100 / d->scale,
+        .logical_height = d->canvas.height * 100 / d->scale,
+        .content_width = f.w - 2 * ui_px(d, BORDER),
+        .content_height = f.h -
+                          ui_px(d, d->appearance.title) -
+                          ui_px(d, BORDER),
+        .scale = d->scale,
+        .glyph_width = ui_px(d, 8),
+        .glyph_height = ui_px(d, 16),
+    };
+    kernos_call(USER_PROCESS_V1,
+                PROCESS_WINDOW_SET,
+                &geometry,
+                sizeof(geometry));
 }
 
 static child_t *find_child (
@@ -224,14 +253,25 @@ void surface_changes (
             {
                 d->focus = info->handle;
             }
+            if (d->drag_view == replacement->view)
+            {
+                d->drag_view = info->handle;
+            }
+            if (d->capture == replacement->view)
+            {
+                d->capture = info->handle;
+            }
             if (!replacement->width)
             {
                 rect_t frame = replacement->frame;
                 frame.w =
-                    max(frame.w, info->width + 2 * BORDER);
+                    max(frame.w,
+                        info->width + 2 * ui_px(d, BORDER));
                 frame.h =
                     max(frame.h,
-                        info->height + TITLE + BORDER);
+                        info->height +
+                            ui_px(d, d->appearance.title) +
+                            ui_px(d, BORDER));
                 resize(d, replacement, frame);
             }
             replacement->view = info->handle;
@@ -289,10 +329,14 @@ void surface_changes (
                         .revision = info->revision};
         child_t *child = find_child(d, w->pid);
         rect_t frame = {
-            46 + shift,
-            65 + shift,
-            max(280, info->width + 2 * BORDER),
-            max(160, info->height + TITLE + BORDER)};
+            ui_px(d, 46 + shift),
+            ui_px(d, 65 + shift),
+            max(ui_px(d, 280),
+                info->width + 2 * ui_px(d, BORDER)),
+            max(ui_px(d, 160),
+                info->height +
+                    ui_px(d, d->appearance.title) +
+                    ui_px(d, BORDER))};
         if (child && child->remembered.w)
         {
             frame = child->remembered;
@@ -347,7 +391,11 @@ static void forward (
 }
 
 static void launch (
-    desktop_t *d, const char *path, const char *name
+    desktop_t *d,
+    const char *path,
+    const char *name,
+    const app_t *entry,
+    const char *document
 )
 {
     if (d->used == WINDOW_LIMIT)
@@ -359,7 +407,42 @@ static void launch (
     {
         if (!d->children[i].pid)
         {
-            int64_t pid = proc_spawn(path);
+            int64_t pid;
+            if (entry || document)
+            {
+                const char *args[PROCESS_ARGUMENT_LIMIT];
+                unsigned count =
+                    entry ? entry->argument_count : 0;
+                if (document &&
+                    count == PROCESS_ARGUMENT_LIMIT)
+                {
+                    message(
+                        d, "Application arguments are full"
+                    );
+                    return;
+                }
+                for (unsigned j = 0; j < count; j++)
+                {
+                    args[j] = entry->arguments +
+                              entry->argument_offsets[j];
+                }
+                if (document)
+                {
+                    args[count++] = document;
+                }
+                pid = proc_spawn_context(
+                    path,
+                    args,
+                    count,
+                    entry && entry->directory[0]
+                        ? entry->directory
+                        : 0
+                );
+            }
+            else
+            {
+                pid = proc_spawn(path);
+            }
             if (pid < 0)
             {
                 message(d, "Unable to launch application");
@@ -381,14 +464,117 @@ static void launch (
                                     (uint64_t)pid};
             resize(d,
                    w,
-                   (rect_t){
-                       46 + shift, 65 + shift, 280, 160});
+                   (rect_t){ui_px(d, 46 + shift),
+                            ui_px(d, 65 + shift),
+                            ui_px(d, 280),
+                            ui_px(d, 160)});
             set_focus(d, w);
             message(d, 0);
             return;
         }
     }
     message(d, "Application limit reached");
+}
+
+static const app_t *associated_app (
+    desktop_t *d, const char *config, const char *suffix
+)
+{
+    char text[4096];
+    if (config_read(config, text, sizeof(text)) < 0)
+    {
+        return 0;
+    }
+    for (char *line = text; *line;)
+    {
+        char *end = line, *equals = 0;
+        while (*end && *end != '\n')
+        {
+            if (*end == '=' && !equals)
+            {
+                equals = end;
+            }
+            end++;
+        }
+        char *next = *end ? end + 1 : end;
+        if (end > line && end[-1] == '\r')
+        {
+            end--;
+        }
+        *end = 0;
+        if (equals && *line != '#')
+        {
+            *equals++ = 0;
+            if (strcmp(line, suffix))
+            {
+                for (unsigned i = 0; i < d->app_count; i++)
+                {
+                    if (strcmp(d->apps[i].id, equals))
+                    {
+                        return &d->apps[i];
+                    }
+                }
+            }
+        }
+        line = next;
+    }
+    return 0;
+}
+
+static void open_document (
+    desktop_t *d
+)
+{
+    char path[FS_MAX_PATH];
+    if (proc_clipboard(PROCESS_NEXT_DOCUMENT,
+                       path,
+                       sizeof(path)) < 0)
+    {
+        return;
+    }
+    char suffix[FS_MAX_NAME] = {0};
+    const char *extension = path;
+    for (const char *p = path; *p; p++)
+    {
+        if (*p == '/' || *p == '.')
+        {
+            extension = p;
+        }
+    }
+    if (*extension == '.' &&
+        strlen(extension + 1) < FS_MAX_NAME)
+    {
+        for (unsigned i = 0; extension[i + 1]; i++)
+        {
+            char ch = extension[i + 1];
+            suffix[i] = ch >= 'A' && ch <= 'Z'
+                            ? ch + 'a' - 'A'
+                            : ch;
+        }
+    }
+    if (*suffix && !discover(d))
+    {
+        static const char *const locations[] = {
+            ASSOCIATION_OVERRIDE,
+            ASSOCIATION_CONFIG,
+            ASSOCIATION_CONFIG ".recovery",
+            ASSOCIATION_DEFAULT};
+        for (unsigned i = 0;
+             i < sizeof(locations) / sizeof(*locations);
+             i++)
+        {
+            const app_t *entry =
+                associated_app(d, locations[i], suffix);
+            if (entry)
+            {
+                launch(
+                    d, entry->path, entry->name, entry, path
+                );
+                return;
+            }
+        }
+    }
+    launch(d, "RAM:/system/bin/qpad.elf", "QPad", 0, path);
 }
 
 static void collect (
@@ -462,9 +648,8 @@ static void menu_enter (
         }
         else if (selected < (int)d->app_count)
         {
-            launch(d,
-                   d->apps[selected].path,
-                   d->apps[selected].name);
+            const app_t *entry = &d->apps[selected];
+            launch(d, entry->path, entry->name, entry, 0);
         }
     }
     else if (which == 2 && selected < (int)d->used)
@@ -494,19 +679,14 @@ static void terminal (
 {
     if (d->terminal)
     {
-        launch(d, d->terminal, "Terminal fixture");
+        launch(d, d->terminal, "Terminal fixture", 0, 0);
         return;
     }
-    discover(d);
-    for (unsigned i = 0; i < d->app_count; i++)
-    {
-        if (strcmp(d->apps[i].name, "terminal"))
-        {
-            launch(d, d->apps[i].path, d->apps[i].name);
-            return;
-        }
-    }
-    message(d, "Graphical terminal unavailable");
+    launch(d,
+           "RAM:/system/bin/qtterminal.elf",
+           "Terminal",
+           0,
+           0);
 }
 
 static void start_drag (
@@ -570,7 +750,9 @@ static int key (
             {
                 d->selected = code == 0x147 ? 0 : total - 1;
             }
-            int visible = (d->canvas.height - PANEL) / 24;
+            int visible = (d->canvas.height -
+                           ui_px(d, d->appearance.panel)) /
+                          ui_px(d, 24);
             d->first =
                 clamp(d->first,
                       max(0, d->selected - visible + 1),
@@ -583,39 +765,41 @@ static int key (
     if (d->drag >= 3)
     {
         window_t *dragged = find_window(d, d->drag_view);
-        if (dragged)
+        if (!dragged)
         {
-            rect_t f = dragged->frame;
-            if (code == 1)
+            d->drag = 0;
+            return 0;
+        }
+        rect_t f = dragged->frame;
+        if (code == 1)
+        {
+            resize(d, dragged, d->original);
+            d->drag = 0;
+        }
+        else if (code == 0x1C)
+        {
+            d->drag = 0;
+        }
+        else if (code == 0x14B || code == 0x14D ||
+                 code == 0x148 || code == 0x150)
+        {
+            int x = code == 0x14B   ? -16
+                    : code == 0x14D ? 16
+                                    : 0;
+            int y = code == 0x148   ? -16
+                    : code == 0x150 ? 16
+                                    : 0;
+            if (d->drag == 3)
             {
-                resize(d, dragged, d->original);
-                d->drag = 0;
+                f.x += ui_px(d, x);
+                f.y += ui_px(d, y);
             }
-            else if (code == 0x1C)
+            else
             {
-                d->drag = 0;
+                f.w += ui_px(d, x);
+                f.h += ui_px(d, y);
             }
-            else if (code == 0x14B || code == 0x14D ||
-                     code == 0x148 || code == 0x150)
-            {
-                int x = code == 0x14B   ? -16
-                        : code == 0x14D ? 16
-                                        : 0;
-                int y = code == 0x148   ? -16
-                        : code == 0x150 ? 16
-                                        : 0;
-                if (d->drag == 3)
-                {
-                    f.x += x;
-                    f.y += y;
-                }
-                else
-                {
-                    f.w += x;
-                    f.h += y;
-                }
-                resize(d, dragged, f);
-            }
+            resize(d, dragged, f);
         }
         return 1;
     }
@@ -662,15 +846,33 @@ static void content_event (
     int old_y
 )
 {
-    int64_t x = w->frame.x + BORDER;
-    int64_t y = w->frame.y + TITLE;
-    int width = w->frame.w - 2 * BORDER;
-    int height = w->frame.h - TITLE - BORDER;
+    int64_t x = w->frame.x + ui_px(d, BORDER);
+    int64_t y = w->frame.y + ui_px(d, d->appearance.title);
+    int width = w->frame.w - 2 * ui_px(d, BORDER);
+    int height = w->frame.h -
+                 ui_px(d, d->appearance.title) -
+                 ui_px(d, BORDER);
     e.x = ((d->x - x) * w->width / width) -
           ((old_x - x) * w->width / width);
     e.y = ((d->y - y) * w->height / height) -
           ((old_y - y) * w->height / height);
-    forward(e);
+    if (w->width && w->height)
+    {
+        const process_pointer_t pointer = {
+            .header = PROCESS_REQUEST(process_pointer_t),
+            .relative = e,
+            .x = clamp((d->x - x) * w->width / width,
+                       0,
+                       w->width - 1),
+            .y = clamp((d->y - y) * w->height / height,
+                       0,
+                       w->height - 1),
+        };
+        kernos_call(USER_PROCESS_V1,
+                    PROCESS_FORWARD_POINTER,
+                    &pointer,
+                    sizeof(pointer));
+    }
 }
 
 static void pointer (
@@ -678,13 +880,21 @@ static void pointer (
 )
 {
     int old_x = d->x, old_y = d->y;
-    damage(d, (rect_t){d->x, d->y, 9, 15});
+    damage(d,
+           (rect_t){d->x,
+                    d->y,
+                    pointer_px(d, 9),
+                    pointer_px(d, 15)});
     d->pointer = 1;
     d->x =
         clamp((int64_t)d->x + e.x, 0, d->canvas.width - 1);
     d->y =
         clamp((int64_t)d->y + e.y, 0, d->canvas.height - 1);
-    damage(d, (rect_t){d->x, d->y, 9, 15});
+    damage(d,
+           (rect_t){d->x,
+                    d->y,
+                    pointer_px(d, 9),
+                    pointer_px(d, 15)});
     int pressed = (e.buttons & 1) && !(d->buttons & 1);
     d->buttons = e.buttons;
     if (d->drag && d->drag < 3)
@@ -709,6 +919,10 @@ static void pointer (
         }
         else
         {
+            if (w && (e.flags & INPUT_POINTER_CANCEL))
+            {
+                resize(d, w, d->original);
+            }
             d->drag = 0;
         }
         return;
@@ -726,9 +940,11 @@ static void pointer (
         }
         return;
     }
-    if (d->y < PANEL && pressed)
+    if (d->y < ui_px(d, d->appearance.panel) && pressed)
     {
-        int which = d->x < 92 ? 1 : d->x < 178 ? 2 : 0;
+        int which = d->x < ui_px(d, 92)    ? 1
+                    : d->x < ui_px(d, 178) ? 2
+                                           : 0;
         menu(d, d->menu == which ? 0 : which);
         return;
     }
@@ -738,9 +954,12 @@ static void pointer (
         {
             int total =
                 d->menu == 1 ? d->app_count + 1 : d->used;
-            int x = d->menu == 1 ? 0 : 92;
-            int i = d->first + (d->y - PANEL) / 24;
-            if (d->x >= x && d->x < x + 248 && i < total)
+            int x = d->menu == 1 ? 0 : ui_px(d, 92);
+            int i = d->first +
+                    (d->y - ui_px(d, d->appearance.panel)) /
+                        ui_px(d, 24);
+            if (d->x >= x && d->x < x + ui_px(d, 248) &&
+                i < total)
             {
                 d->selected = i;
                 menu_enter(d);
@@ -767,13 +986,13 @@ static void pointer (
             uint64_t id = w->view;
             set_focus(d, w);
             w = find_window(d, id);
-            if (d->y < f.y + TITLE)
+            if (d->y < f.y + ui_px(d, d->appearance.title))
             {
-                if (d->x >= f.x + f.w - 20)
+                if (d->x >= f.x + f.w - ui_px(d, 20))
                 {
                     route(PROCESS_TERMINATE, w->pid);
                 }
-                else if (d->x >= f.x + f.w - 44)
+                else if (d->x >= f.x + f.w - ui_px(d, 44))
                 {
                     minimise(d, w);
                 }
@@ -783,14 +1002,15 @@ static void pointer (
                 }
                 return;
             }
-            if (d->x >= f.x + f.w - 8 &&
-                d->y >= f.y + f.h - 8)
+            if (d->x >= f.x + f.w - ui_px(d, 8) &&
+                d->y >= f.y + f.h - ui_px(d, 8))
             {
                 start_drag(d, w, 2);
                 return;
             }
         }
-        if (w->view == d->focus && d->y >= f.y + TITLE)
+        if (w->view == d->focus &&
+            d->y >= f.y + ui_px(d, d->appearance.title))
         {
             if (e.buttons)
             {
@@ -809,6 +1029,12 @@ static void input (
     if (e.type == INPUT_RESET)
     {
         memset(d->consumed, 0, sizeof(d->consumed));
+        window_t *dragged =
+            d->drag ? find_window(d, d->drag_view) : 0;
+        if (dragged)
+        {
+            resize(d, dragged, d->original);
+        }
         d->buttons = d->drag = 0;
         d->capture = 0;
     }
@@ -861,12 +1087,93 @@ static void number (
     print(bytes + i);
 }
 
+static int desktop_scale (
+    const char *value
+)
+{
+    static const char *const names[] = {
+        "100", "125", "150", "175", "200"};
+    for (unsigned i = 0; i < sizeof(names) / sizeof(*names);
+         i++)
+    {
+        if (strcmp(value, names[i]))
+        {
+            return 100 + 25 * i;
+        }
+    }
+    return 0;
+}
+
+static int desktop_font (
+    const char *value
+)
+{
+    if (strcmp(value, "kernos16x32"))
+    {
+        return 1;
+    }
+    return strcmp(value, "kernos8x16") ? 0 : -1;
+}
+
+static void apply_display (
+    desktop_t *d, int override_scale, int override_font
+)
+{
+    preferences_t display, appearance;
+    preferences_load(PREF_DISPLAY, &display);
+    preferences_load(PREF_APPEARANCE, &appearance);
+    unsigned scale = override_scale
+                         ? (unsigned)override_scale
+                         : display.scale;
+    unsigned font = override_font >= 0
+                        ? (unsigned)override_font
+                        : display.font;
+    if (d->scale == scale && d->large_font == font &&
+        appearance.panel == d->appearance.panel &&
+        appearance.title == d->appearance.title &&
+        appearance.pointer == d->appearance.pointer &&
+        appearance.theme == d->appearance.theme)
+    {
+        return;
+    }
+    unsigned old_factor =
+        d->scale * (d->large_font ? 2 : 1);
+    unsigned factor = scale * (font ? 2 : 1);
+    if ((uint64_t)d->canvas.width * 100 < factor * 360U ||
+        (uint64_t)d->canvas.height * 100 < factor * 220U)
+    {
+        return;
+    }
+    d->scale = scale;
+    d->large_font = font;
+    d->appearance = appearance;
+    d->capture = d->drag = 0;
+    d->first = 0;
+    for (unsigned i = 0; i < d->used; i++)
+    {
+        window_t *window = &d->windows[i];
+        rect_t frame = window->frame;
+        frame.x = (int64_t)frame.x * factor / old_factor;
+        frame.y = (int64_t)frame.y * factor / old_factor;
+        frame.w = (int64_t)frame.w * factor / old_factor;
+        frame.h = (int64_t)frame.h * factor / old_factor;
+        resize(d, window, frame);
+    }
+    redraw(d);
+}
+
 int main (
     int argc, char **argv
 )
 {
     desktop_t *d = &desktop;
-    const char *config = "RAM:/scallop/wallpaper.conf";
+    int override_scale = 0, override_font = -1;
+    preferences_t display;
+    preferences_load(PREF_DISPLAY, &display);
+    preferences_load(PREF_APPEARANCE, &d->appearance);
+    d->scale = display.scale;
+    d->large_font = display.font;
+    const char *config = 0;
     int wallpaper = 1;
     for (int i = 1; i < argc; i++)
     {
@@ -878,6 +1185,35 @@ int main (
                  i + 1 < argc)
         {
             config = argv[++i];
+        }
+        else if (strcmp(argv[i], "--scale") ||
+                 strcmp(argv[i], "--font"))
+        {
+            int scale_option = strcmp(argv[i], "--scale");
+            if (++i == argc)
+            {
+                print(
+                    "Scallop needs a display option value\n"
+                );
+                return 1;
+            }
+            int value = scale_option
+                            ? desktop_scale(argv[i])
+                            : desktop_font(argv[i]);
+            if (scale_option ? !value : value < 0)
+            {
+                print("Invalid Scallop display option\n");
+                return 1;
+            }
+            if (scale_option)
+            {
+                d->scale = override_scale = value;
+            }
+            else
+            {
+                d->large_font = value;
+                override_font = value;
+            }
         }
         else
         {
@@ -894,6 +1230,14 @@ int main (
         print("Scallop could not initialise the desktop\n");
         return 1;
     }
+    if (mode.width < (unsigned)ui_px(d, 360) ||
+        mode.height < (unsigned)ui_px(d, 220))
+    {
+        d->scale = 100;
+        d->large_font = 0;
+        d->message =
+            "Display too small for requested scale or font";
+    }
     d->x = mode.width / 2;
     d->y = mode.height / 2;
     redraw(d);
@@ -905,16 +1249,29 @@ int main (
     if (wallpaper)
     {
         const char *arguments[] = {config};
-        int64_t worker = proc_spawn_args(
-            "RAM:/scallop/wallpaper.elf", arguments, 1
-        );
+        int64_t worker =
+            proc_spawn_args("RAM:/system/bin/wallpaper.elf",
+                            arguments,
+                            config ? 1 : 0);
         if (worker > 0)
         {
             d->wallpaper_pid = worker;
         }
     }
+    const user_request_header_t clock =
+        PROCESS_REQUEST(user_request_header_t);
+    uint64_t next_display_update = 0;
     while (!d->quitting)
     {
+        uint64_t now = kernos_call(USER_PROCESS_V1,
+                                   PROCESS_TIME,
+                                   &clock,
+                                   sizeof(clock));
+        if (now >= next_display_update)
+        {
+            next_display_update = now + 500;
+            apply_display(d, override_scale, override_font);
+        }
         user_event_t event;
         for (unsigned i = 0; i < 64 && !proc_event(&event);
              i++)
@@ -922,6 +1279,7 @@ int main (
             input(d, event);
         }
         collect(d);
+        open_document(d);
         surface_changes(d);
         if (d->dirty.w)
         {

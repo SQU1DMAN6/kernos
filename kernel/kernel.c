@@ -2,6 +2,8 @@
 #include "include/block.h"
 #include "include/boot.h"
 #include "include/clock.h"
+#include "include/elf.h"
+#include "include/elitebook_touchpad.h"
 #include "include/exec_path.h"
 #include "include/framebuffer.h"
 #include "include/idt.h"
@@ -19,7 +21,6 @@
 #include "include/terminal.h"
 #include "include/timer.h"
 #include "include/touchpad.h"
-#include "include/elitebook_touchpad.h"
 #include "include/version.h"
 #include "include/vfs.h"
 #include "include/xhci.h"
@@ -243,7 +244,9 @@ void kmain (
         {
             irq_set_handler(12, keyboard_irq);
             pic_unmask(12);
-            serial_write_string("[ INPUT ] PS/2 pointer ready\n");
+            serial_write_string(
+                "[ INPUT ] PS/2 pointer ready\n"
+            );
         }
     }
     if (!firmware_keyboard)
@@ -297,7 +300,32 @@ void kmain (
             serial_write_char('\n');
         }
     }
+    int root_status = storage_boot_root(&boot);
+    if (root_status)
+    {
+        const char *message =
+            root_status > 0
+                ? "Persistent root available at X:/"
+                : sys_error(root_status);
+        serial_write_string("[ ROOT ] ");
+        serial_write_string(message);
+        serial_write_char('\n');
+        kprint(root_status > 0
+                   ? "[  OK  ] "
+                   : "[ WARN ] Persistent root: ");
+        kprint(message);
+        kprintln();
+    }
     terminal_expand_history();
+    if (root_status > 0)
+    {
+        fs_info_t config;
+        if (!vfs_stat("X:/config/system/storage.conf",
+                      &config))
+        {
+            elf_run_storage_startup();
+        }
+    }
     if (poll_keyboard)
     {
         kprint("[  OK  ] PS/2 keyboard enabled\n");
@@ -347,6 +375,7 @@ void kmain (
     __asm__ volatile("sti" ::: "memory");
     for (;;)
     {
+        storage_poll();
         int dispatched = process_pump();
         int polling = keyboard_poll_sources();
         keyboard_process();
@@ -356,8 +385,8 @@ void kmain (
         // Close the gap where IRQ1 could enqueue input just
         // before halt.
         __asm__ volatile("cli" ::: "memory");
-        if (timer_preemptive() && !dispatched && !polling && !keyboard_pending() &&
-            timer_ticks == tick)
+        if (timer_preemptive() && !dispatched && !polling &&
+            !keyboard_pending() && timer_ticks == tick)
         {
             __asm__ volatile("sti; hlt" ::: "memory");
         }

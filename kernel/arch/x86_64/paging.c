@@ -363,6 +363,7 @@ int vm_space_create (
         return 0;
     }
     space->root = (void *)(uintptr_t)physical;
+    space->owned_pages = 0;
     for (unsigned i = 0; i < 512; i++)
     {
         space->root[i] = boot_pml4[i];
@@ -413,6 +414,7 @@ int vm_space_destroy (
     }
     pmm_free((uintptr_t)space->root, 1);
     space->root = 0;
+    space->owned_pages = 0;
     return 1;
 }
 
@@ -549,6 +551,7 @@ static int allocate_user_page (
         vm_unmap(page, PAGE_SIZE);
     }
     *entry = physical | user_flags(flags);
+    space->owned_pages++;
     refresh_user_page(space, address);
     return 1;
 }
@@ -628,8 +631,12 @@ int vm_user_unmap (
     *entry = 0;
     prune_user_tables(space, address);
     refresh_user_page(space, address);
-    return (old & PAGE_BORROWED) ||
-           pmm_free(old & PAGE_ADDRESS, 1);
+    if (old & PAGE_BORROWED)
+    {
+        return 1;
+    }
+    space->owned_pages--;
+    return pmm_free(old & PAGE_ADDRESS, 1);
 }
 
 void *vm_user_translate (

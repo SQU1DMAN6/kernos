@@ -122,5 +122,7 @@ void input_release (
         }
     }
     input_pointer(source,
-                  (user_event_t){.type = INPUT_POINTER});
+                  (user_event_t){.type = INPUT_POINTER,
+                                 .flags =
+                                     INPUT_POINTER_CANCEL});
 }

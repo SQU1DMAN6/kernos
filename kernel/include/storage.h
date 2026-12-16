@@ -2,6 +2,7 @@
 #define KERNOS_STORAGE_H
 
 #include "block.h"
+#include "boot.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -39,10 +40,15 @@ typedef struct
 } storage_info_t;
 
 void storage_init (void);
+void storage_poll (void);
 // Returns 1 for an item, zero at the end, or a negative
 // status.
 int storage_list (size_t index, storage_info_t *info);
 int storage_mount (unsigned partition, int writable);
 int storage_unmount (unsigned partition);
+int storage_find_uuid (const char *uuid,
+                       unsigned *partition);
+int storage_boot_root (const boot_info_t *boot);
+int storage_mount_uuid (const char *uuid, int writable);
 
 #endif

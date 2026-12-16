@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=InputPad
+Exec=InputPad.elf
+Icon=terminal
+Categories=Utility;
+Comment=Preview keyboard input

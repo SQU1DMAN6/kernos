@@ -75,9 +75,13 @@ int vfs_mount (uint32_t volume,
                void *context,
                int readonly);
 int vfs_unmount (uint32_t volume);
+int vfs_bind_root (uint32_t volume);
+void vfs_admin_access (int enabled);
+void vfs_disconnect (uint32_t volume);
 int vfs_sync (void);
 int vfs_sync_path (const char *path);
 int vfs_volume (const char *canonical, uint32_t *volume);
+int vfs_revision (const char *path, uint64_t *revision);
 int vfs_resolve (const char *cwd,
                  const char *path,
                  char out[FS_MAX_PATH]);
@@ -91,6 +95,7 @@ int vfs_readdir (const char *path,
                  uint64_t *cookie,
                  fs_info_t *info);
 int vfs_create (const char *path, fs_type_t type);
+int vfs_check_remove_tree (const char *path);
 int vfs_remove (const char *path, fs_type_t type);
 int vfs_rename (const char *from, const char *to);
 int vfs_open (const char *path, unsigned flags);

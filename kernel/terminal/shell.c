@@ -1,4 +1,6 @@
 #include "../include/shell.h"
+#include "../include/admin.h"
+#include "../include/command.h"
 #include "../include/exec_path.h"
 #include "../include/file_display.h"
 #include "../include/file_ops.h"
@@ -23,112 +25,6 @@ static uint64_t history_count, history_index;
 // Expansion can be larger than the editable input line.
 static char expanded_input[8192];
 
-static size_t path_reference (
-    const char *text
-)
-{
-    if (strncmp(text, "{PATH}", 6))
-    {
-        return 6;
-    }
-    if (strncmp(text, "PATH", 4))
-    {
-        char next = text[4];
-        if (!((next >= 'a' && next <= 'z') ||
-              (next >= 'A' && next <= 'Z') ||
-              (next >= '0' && next <= '9') || next == '_'))
-        {
-            return 4;
-        }
-    }
-    return 0;
-}
-
-static int parse_arguments (
-    const char *in, char *args[]
-)
-{
-    int count = 0;
-    char *out = expanded_input;
-    const char *limit =
-        expanded_input + sizeof(expanded_input);
-    while (*in)
-    {
-        while (*in == ' ' || *in == '\t')
-        {
-            in++;
-        }
-        if (!*in)
-        {
-            break;
-        }
-        if (count == MAX_ARGUMENTS)
-        {
-            return K_INVALID;
-        }
-        args[count++] = out;
-        char quote = 0;
-        while (*in &&
-               (quote || (*in != ' ' && *in != '\t')))
-        {
-            char c = *in++;
-            if (c == quote)
-            {
-                quote = 0;
-                continue;
-            }
-            if (!quote && (c == '"' || c == '\''))
-            {
-                quote = c;
-                continue;
-            }
-            if (c == '\\' &&
-                (!quote || (quote == '"' &&
-                            (*in == '"' || *in == '\\' ||
-                             *in == '$'))))
-            {
-                if (!*in)
-                {
-                    return K_INVALID;
-                }
-                c = *in++;
-            }
-            else if (c == '$' && quote != '\'')
-            {
-                size_t reference = path_reference(in);
-                if (reference)
-                {
-                    const char *value = exec_path_value();
-                    size_t length = strlen(value);
-                    if (length >= (size_t)(limit - out))
-                    {
-                        return K_RANGE;
-                    }
-                    memcpy(out, value, length);
-                    out += length;
-                    in += reference;
-                    continue;
-                }
-            }
-            if (out == limit)
-            {
-                return K_RANGE;
-            }
-            *out++ = c;
-        }
-        if (quote)
-        {
-            return K_INVALID;
-        }
-        if (out == limit)
-        {
-            return K_RANGE;
-        }
-        *out++ = 0;
-    }
-    return count;
-}
-
 static void report (
     int status
 )
@@ -140,22 +36,71 @@ static void report (
     }
 }
 
-static int list (
-    const char *path
+static void console_write_text (
+    void *context, const char *text
 )
 {
-    uint64_t cookie = 0;
-    fs_info_t entry;
-    int status;
-    while ((status = sys_readdir(path, &cookie, &entry)) >
-           0)
-    {
-        kprint(entry.type == FS_DIRECTORY ? "[D] "
-                                          : "[*] ");
-        kprint(entry.name);
-        kprintln();
-    }
-    return status;
+    (void)context;
+    kprint(text);
+}
+
+static void console_clear (
+    void *context
+)
+{
+    (void)context;
+    sys_terminal_clear();
+}
+
+static int console_pwd (
+    void *context, char path[FS_MAX_PATH]
+)
+{
+    (void)context;
+    return sys_pwd(path, FS_MAX_PATH);
+}
+
+static int console_cd (
+    void *context, const char *path
+)
+{
+    (void)context;
+    return sys_chdir(path);
+}
+
+static int console_cat (
+    void *context, const char *path
+)
+{
+    (void)context;
+    return file_cat(path);
+}
+
+static int console_set_path (
+    void *context, const char *path
+)
+{
+    (void)context;
+    return exec_set_path(path);
+}
+
+static int console_readdir (
+    void *context,
+    const char *path,
+    uint64_t *cookie,
+    fs_info_t *info
+)
+{
+    (void)context;
+    return sys_readdir(path, cookie, info);
+}
+
+static int console_stat (
+    void *context, const char *path, fs_info_t *info
+)
+{
+    (void)context;
+    return sys_stat(path, info);
 }
 
 static int write_text (
@@ -527,6 +472,20 @@ static int run (
     int argc, char *argv[]
 )
 {
+    static const command_console_t console = {
+        .write = console_write_text,
+        .clear = console_clear,
+        .pwd = console_pwd,
+        .cd = console_cd,
+        .cat = console_cat,
+        .set_path = console_set_path,
+        .readdir = console_readdir,
+        .stat = console_stat};
+    int builtin;
+    if (command_builtin(&console, argc, argv, &builtin))
+    {
+        return builtin;
+    }
     const char *cmd = argv[0];
     if (strcmp(cmd, "setfont"))
     {
@@ -551,28 +510,8 @@ static int run (
                    ? exec_command(argc - 1, argv + 1, 1)
                    : K_INVALID;
     }
-    if (strcmp(cmd, "setpath"))
-    {
-        return argc == 2 ? exec_set_path(argv[1])
-                         : K_INVALID;
-    }
     if (strcmp(cmd, "lsdisk") && argc == 1)
         return list_disks();
-    if (strcmp(cmd, "ls") && argc <= 2)
-        return list(argc == 2 ? argv[1] : ".");
-    if (strcmp(cmd, "cd") && argc == 2)
-        return sys_chdir(argv[1]);
-    if (strcmp(cmd, "pwd") && argc == 1)
-    {
-        char path[FS_MAX_PATH];
-        int status = sys_pwd(path, sizeof(path));
-        if (!status)
-        {
-            kprint(path);
-            kprintln();
-        }
-        return status;
-    }
     if ((strcmp(cmd, "new") || strcmp(cmd, "create")) &&
         argc == 2)
         return sys_create(argv[1]);
@@ -588,21 +527,6 @@ static int run (
         return sys_delete(argv[1]);
     if (strcmp(cmd, "rename") && argc == 3)
         return sys_rename(argv[1], argv[2]);
-    if (strcmp(cmd, "stat") && argc == 2)
-    {
-        fs_info_t entry;
-        int status = sys_stat(argv[1], &entry);
-        if (!status)
-        {
-            kprint(entry.type == FS_DIRECTORY ? "Directory"
-                                              : "File");
-            kprint("  ");
-            kprint_uint(entry.size);
-            kprint(entry.readonly ? " bytes  Read-only\n"
-                                  : " bytes  Read/write\n");
-        }
-        return status;
-    }
     if ((strcmp(cmd, "write") || strcmp(cmd, "append")) &&
         argc >= 3)
         return write_text(argv[1],
@@ -611,22 +535,25 @@ static int run (
                               : VFS_TRUNCATE,
                           argv + 2,
                           argc - 2);
-    if (strcmp(cmd, "cat") && argc == 2)
-        return file_cat(argv[1]);
     if (strcmp(cmd, "bd") || strcmp(cmd, "xxd"))
     {
         return file_dump(argc, argv);
     }
-    if (strcmp(cmd, "echo"))
+    if (strcmp(cmd, "admin") && argc == 2 &&
+        (strcmp(argv[1], "setup") ||
+         strcmp(argv[1], "password")))
     {
-        for (int i = 1; i < argc; i++)
+        int rotate = strcmp(argv[1], "password");
+        int status = admin_configure(rotate);
+        if (!status)
         {
-            if (i > 1)
-                kprint(" ");
-            kprint(argv[i]);
+            kprint(
+                rotate ? "Administrator password rotated"
+                       : "Administrator password configured"
+            );
+            kprintln();
         }
-        kprintln();
-        return 0;
+        return status;
     }
     if (strcmp(cmd, "poweroff") && argc == 1)
     {
@@ -641,9 +568,7 @@ static int run (
         reboot();
         return 0;
     }
-    if (strcmp(cmd, "clear") && argc == 1)
-        sys_terminal_clear();
-    else if (strcmp(cmd, "memi") && argc <= 2)
+    if (strcmp(cmd, "memi") && argc <= 2)
         print_memory(argc == 2 ? argv[1] : 0);
     else if (strcmp(cmd, "pci") && argc <= 2)
         list_pci(argc == 2 ? argv[1] : 0);
@@ -698,6 +623,7 @@ static int run (
             "    usertest\n"
             "    run <program|path> [args...]\n"
             "    setpath <file>\n"
+            "    admin setup|password\n"
             "    reboot\n"
             "    poweroff\n\n"
             "Navigation:\n"
@@ -780,7 +706,12 @@ void execute_command (
     if (count > 0)
     {
         char *args[MAX_ARGUMENTS];
-        int argc = parse_arguments(line, args);
+        int argc = command_parse(line,
+                                 args,
+                                 MAX_ARGUMENTS,
+                                 expanded_input,
+                                 sizeof(expanded_input),
+                                 exec_path_value());
         if (argc)
             report(argc < 0 ? argc : run(argc, args));
     }

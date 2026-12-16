@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Settings
+Exec=settings.elf
+Icon=settings
+Categories=System;
+Comment=Configure the desktop

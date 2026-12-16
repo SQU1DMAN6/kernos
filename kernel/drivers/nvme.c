@@ -269,6 +269,14 @@ static int identify (
                        .cdw10 = cns});
 }
 
+static int nvme_present (
+    void *context
+)
+{
+    nvme_namespace_t *ns = context;
+    return reg_read(ns->host->regs, REG_CSTS) != UINT32_MAX;
+}
+
 static void register_namespace (
     nvme_host_t *host, uint32_t nsid, const char *model
 )
@@ -298,6 +306,7 @@ static void register_namespace (
                            .sector_size = sector_size,
                            .writable = !(data[99] & 1),
                            .transport = BLOCK_NVME,
+                           .present = nvme_present,
                            .namespace_id = nsid};
     strcpy(disk.model, model);
     if (block_register(&disk) < 0)

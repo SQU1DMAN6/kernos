@@ -216,31 +216,27 @@ static int find_program (
     return program_status(path);
 }
 
-int exec_command (
-    int argc, char *argv[], int explicit_run
+int exec_find_program (
+    const char *name, char *candidate, int current_directory
 )
 {
-    if (!*argv[0])
+    if (!*name)
     {
         return K_INVALID;
     }
-    for (const char *p = argv[0]; *p; p++)
+    for (const char *p = name; *p; p++)
     {
         if (*p == '/' || *p == ':')
         {
-            return elf_run(argv[0], argc, argv);
+            return K_INVALID;
         }
     }
-    char candidate[FS_MAX_PATH];
-    if (explicit_run)
+    if (current_directory)
     {
-        int status =
-            find_program("", 0, argv[0], candidate);
+        int status = find_program("", 0, name, candidate);
         if (status != K_NOENT)
         {
-            return status < 0
-                       ? status
-                       : elf_run(candidate, argc, argv);
+            return status;
         }
     }
     const char *line = path_value;
@@ -256,14 +252,30 @@ int exec_command (
             line++;
         }
         int status = find_program(
-            directory, line - directory, argv[0], candidate
+            directory, line - directory, name, candidate
         );
         if (status != K_NOENT)
         {
-            return status < 0
-                       ? status
-                       : elf_run(candidate, argc, argv);
+            return status;
         }
     }
     return K_NOENT;
+}
+
+int exec_command (
+    int argc, char *argv[], int explicit_run
+)
+{
+    for (const char *p = argv[0]; *p; p++)
+    {
+        if (*p == '/' || *p == ':')
+        {
+            return elf_run(argv[0], argc, argv);
+        }
+    }
+    char candidate[FS_MAX_PATH];
+    int status =
+        exec_find_program(argv[0], candidate, explicit_run);
+    return status < 0 ? status
+                      : elf_run(candidate, argc, argv);
 }

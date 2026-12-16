@@ -1,13 +1,7 @@
+#include "../../kernel/include/kernos16x32.h"
 #include "../../kernel/include/kernos8x16.h"
 #include "../../kernel/include/status.h"
 #include "desktop.h"
-
-#define BACKGROUND 0xFF183745
-#define PANEL_BG 0xFF202932
-#define FRAME 0xFF354653
-#define ACTIVE 0xFF006E77
-#define LIGHT 0xFFE9F1EF
-#define MENU_BG 0xFF283642
 
 static uint32_t scratch[4096];
 
@@ -84,20 +78,37 @@ static void label (
     desktop_t *d, int x, int y, const char *text, int cells
 )
 {
+    int width = d->large_font ? 16 : 8;
+    int height = width * 2;
+    int cell_width = ui_px(d, 8),
+        cell_height = ui_px(d, 16);
     for (int n = 0; n < cells && text[n]; n++)
     {
         const uint8_t *glyph =
-            kernos_font8x16[(uint8_t)text[n]];
-        for (int r = 0; r < 16; r++)
+            d->large_font
+                ? kernos_font16x32[(uint8_t)text[n]]
+                : kernos_font8x16[(uint8_t)text[n]];
+        for (int r = 0; r < height; r++)
         {
-            for (int c = 0; c < 8; c++)
+            int top = r * cell_height / height;
+            int bottom = (r + 1) * cell_height / height;
+            for (int c = 0; c < width; c++)
             {
-                if ((glyph[r] & (0x80 >> c)))
+                if (glyph[r * (width / 8) + c / 8] &
+                    (0x80 >> (c % 8)))
                 {
-                    fill(d,
-                         (rect_t){
-                             x + n * 8 + c, y + r, 1, 1},
-                         LIGHT);
+                    int left = c * cell_width / width;
+                    int right =
+                        (c + 1) * cell_width / width;
+                    fill(
+                        d,
+                        (rect_t){x + n * cell_width + left,
+                                 y + top,
+                                 right - left,
+                                 bottom - top},
+                        desktop_colours[d->appearance.theme]
+                            .text
+                    );
                 }
             }
         }
@@ -133,38 +144,61 @@ static int window (
 )
 {
     rect_t f = w->frame;
-    fill(d, (rect_t){f.x, f.y, BORDER, f.h}, FRAME);
     fill(d,
-         (rect_t){f.x + f.w - BORDER, f.y, BORDER, f.h},
-         FRAME);
+         (rect_t){f.x, f.y, ui_px(d, BORDER), f.h},
+         desktop_colours[d->appearance.theme].frame);
     fill(d,
-         (rect_t){f.x, f.y + f.h - BORDER, f.w, BORDER},
-         FRAME);
-    fill(d, (rect_t){f.x, f.y, f.w, TITLE}, FRAME);
+         (rect_t){f.x + f.w - ui_px(d, BORDER),
+                  f.y,
+                  ui_px(d, BORDER),
+                  f.h},
+         desktop_colours[d->appearance.theme].frame);
     fill(d,
-         (rect_t){f.x + BORDER,
-                  f.y + BORDER,
-                  f.w - 2 * BORDER,
-                  TITLE - BORDER},
-         w->view == d->focus ? ACTIVE : FRAME);
+         (rect_t){f.x,
+                  f.y + f.h - ui_px(d, BORDER),
+                  f.w,
+                  ui_px(d, BORDER)},
+         desktop_colours[d->appearance.theme].frame);
+    fill(d,
+         (rect_t){
+             f.x, f.y, f.w, ui_px(d, d->appearance.title)},
+         desktop_colours[d->appearance.theme].frame);
+    fill(d,
+         (rect_t){f.x + ui_px(d, BORDER),
+                  f.y + ui_px(d, BORDER),
+                  f.w - 2 * ui_px(d, BORDER),
+                  ui_px(d, d->appearance.title) -
+                      ui_px(d, BORDER)},
+         w->view == d->focus
+             ? desktop_colours[d->appearance.theme].accent
+             : desktop_colours[d->appearance.theme].frame);
     label(d,
-          f.x + 8,
-          f.y + 4,
+          f.x + ui_px(d, 8),
+          f.y + ui_px(d, 4),
           child_name(d, w->pid),
-          (f.w - 64) / 8);
-    label(d, f.x + f.w - 40, f.y + 4, "-  X", 4);
-    rect_t content = {f.x + BORDER,
-                      f.y + TITLE,
-                      f.w - 2 * BORDER,
-                      f.h - TITLE - BORDER};
+          (f.w - ui_px(d, 64)) / ui_px(d, 8));
+    label(d,
+          f.x + f.w - ui_px(d, 40),
+          f.y + ui_px(d, 4),
+          "-  X",
+          4);
+    rect_t content = {f.x + ui_px(d, BORDER),
+                      f.y + ui_px(d, d->appearance.title),
+                      f.w - 2 * ui_px(d, BORDER),
+                      f.h - ui_px(d, d->appearance.title) -
+                          ui_px(d, BORDER)};
     if (!w->width)
     {
-        fill(d, content, BACKGROUND);
+        fill(
+            d,
+            content,
+            desktop_colours[d->appearance.theme].background
+        );
         label(d,
-              content.x + 8,
-              content.y + 8,
+              content.x + ui_px(d, 8),
+              content.y + ui_px(d, 8),
               "Waiting for application",
-              (content.w - 16) / 8);
+              (content.w - ui_px(d, 16)) / ui_px(d, 8));
         return 0;
     }
     rect_t clip = intersection(content, d->dirty);
@@ -212,7 +246,9 @@ static int menu_rows (
     const desktop_t *d
 )
 {
-    return (d->canvas.height - PANEL) / 24;
+    return (d->canvas.height -
+            ui_px(d, d->appearance.panel)) /
+           ui_px(d, 24);
 }
 
 static void chrome (
@@ -220,25 +256,39 @@ static void chrome (
 )
 {
     fill(d,
-         (rect_t){0, 0, d->canvas.width, PANEL},
-         PANEL_BG);
+         (rect_t){0,
+                  0,
+                  d->canvas.width,
+                  ui_px(d, d->appearance.panel)},
+         desktop_colours[d->appearance.theme].panel);
     if (d->menu == 1)
     {
-        fill(d, (rect_t){0, 0, 92, PANEL}, ACTIVE);
+        fill(d,
+             (rect_t){0,
+                      0,
+                      ui_px(d, 92),
+                      ui_px(d, d->appearance.panel)},
+             desktop_colours[d->appearance.theme].accent);
     }
     else if (d->menu == 2)
     {
-        fill(d, (rect_t){92, 0, 86, PANEL}, ACTIVE);
+        fill(d,
+             (rect_t){ui_px(d, 92),
+                      0,
+                      ui_px(d, 178) - ui_px(d, 92),
+                      ui_px(d, d->appearance.panel)},
+             desktop_colours[d->appearance.theme].accent);
     }
-    label(d, 10, 7, "Scallop", 10);
-    label(d, 104, 7, "Windows", 9);
+    label(d, ui_px(d, 10), ui_px(d, 7), "Scallop", 10);
+    label(d, ui_px(d, 104), ui_px(d, 7), "Windows", 9);
     if (d->message)
     {
         label(d,
-              189,
-              7,
+              ui_px(d, 189),
+              ui_px(d, 7),
               d->message,
-              (d->canvas.width - 190) / 8);
+              (d->canvas.width - ui_px(d, 190)) /
+                  ui_px(d, 8));
     }
     if (!d->menu)
     {
@@ -246,21 +296,33 @@ static void chrome (
     }
     int total = d->menu == 1 ? d->app_count + 1 : d->used;
     int rows = min(max(1, total - d->first), menu_rows(d));
-    int x = d->menu == 1 ? 0 : 92;
-    fill(d, (rect_t){x, PANEL, 248, rows * 24}, MENU_BG);
+    int x = d->menu == 1 ? 0 : ui_px(d, 92);
+    fill(d,
+         (rect_t){x,
+                  ui_px(d, d->appearance.panel),
+                  ui_px(d, 248),
+                  rows * ui_px(d, 24)},
+         d->appearance.theme
+             ? desktop_colours[d->appearance.theme].frame
+             : 0xFF283642);
     for (int r = 0; r < rows; r++)
     {
         int i = r + d->first;
-        int y = PANEL + r * 24;
+        int y = ui_px(d, d->appearance.panel) +
+                r * ui_px(d, 24);
         if (i == d->selected)
         {
-            fill(d, (rect_t){x, y, 248, 24}, ACTIVE);
+            fill(
+                d,
+                (rect_t){x, y, ui_px(d, 248), ui_px(d, 24)},
+                desktop_colours[d->appearance.theme].accent
+            );
         }
         if (d->menu == 1)
         {
             label(d,
-                  x + 8,
-                  y + 4,
+                  x + ui_px(d, 8),
+                  y + ui_px(d, 4),
                   i == (int)d->app_count ? "Exit Scallop"
                                          : d->apps[i].name,
                   29);
@@ -268,14 +330,18 @@ static void chrome (
         else
         {
             label(d,
-                  x + 8,
-                  y + 4,
+                  x + ui_px(d, 8),
+                  y + ui_px(d, 4),
                   total ? child_name(d, d->windows[i].pid)
                         : "No windows",
                   27);
             if (total && d->windows[i].hidden)
             {
-                label(d, x + 232, y + 4, "-", 1);
+                label(d,
+                      x + ui_px(d, 232),
+                      y + ui_px(d, 4),
+                      "-",
+                      1);
             }
         }
     }
@@ -306,7 +372,11 @@ int paint (
                           background.w * sizeof(uint32_t),
                       pitch))
     {
-        fill(d, background, BACKGROUND);
+        fill(
+            d,
+            background,
+            desktop_colours[d->appearance.theme].background
+        );
     }
     for (unsigned i = 0; i < d->used; i++)
     {
@@ -326,15 +396,21 @@ int paint (
     {
         for (int y = 0; y < 15; y++)
         {
-            int w = 1 + y / 2;
+            int w = pointer_px(d, 1 + y / 2);
+            int top = pointer_px(d, y);
+            int height = pointer_px(d, y + 1) - top;
             fill(d,
-                 (rect_t){d->x, d->y + y, w, 1},
+                 (rect_t){d->x, d->y + top, w, height},
                  0xFF080D10);
-            if (w > 2 && y < 13)
+            if (w > pointer_px(d, 2) && y < 13)
             {
                 fill(d,
-                     (rect_t){d->x + 1, d->y + y, w - 2, 1},
-                     LIGHT);
+                     (rect_t){d->x + pointer_px(d, 1),
+                              d->y + top,
+                              w - pointer_px(d, 2),
+                              height},
+                     desktop_colours[d->appearance.theme]
+                         .text);
             }
         }
     }

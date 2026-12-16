@@ -22,7 +22,11 @@ enum
     K_RANGE = -15,
     K_CORRUPT = -16,
     K_CROSS_DEVICE = -17,
-    K_AGAIN = -18
+    K_AGAIN = -18,
+    K_AMBIGUOUS = -19,
+    K_CHANGED = -20,
+    K_DENIED = -21,
+    K_CANCELLED = -22
 };
 
 const char *sys_error (int status);

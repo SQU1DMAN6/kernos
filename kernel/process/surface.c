@@ -163,6 +163,31 @@ static int display_info (
     return 0;
 }
 
+void surface_restore_output (
+    void
+)
+{
+    process_surface_t *surface = display;
+    if (!surface)
+    {
+        terminal_suspend_display(0);
+        render_terminal();
+        return;
+    }
+    if (surface->width < graphics_width() ||
+        surface->height < graphics_height())
+    {
+        graphics_fill(0);
+    }
+    graphics_blit_bgra(0,
+                       0,
+                       surface->committed,
+                       surface->width,
+                       surface->width,
+                       surface->height);
+    graphics_present();
+}
+
 static int acquire_display (
     process_surfaces_t *owner,
     process_surface_t *surface,
@@ -185,18 +210,7 @@ static int acquire_display (
     display = surface;
     display_owner = owner;
     terminal_suspend_display(1);
-    if (surface->width < graphics_width() ||
-        surface->height < graphics_height())
-    {
-        graphics_fill(0);
-    }
-    graphics_blit_bgra(0,
-                       0,
-                       surface->committed,
-                       surface->width,
-                       surface->width,
-                       surface->height);
-    graphics_present();
+    surface_restore_output();
     serial_write_string("[ SURFACE ] Display acquired\n");
     return 0;
 }
@@ -491,6 +505,7 @@ int64_t surface_v1_call (
         gfx_info_request_t info;
         gfx_commit_request_t commit;
         gfx_publish_request_t publish;
+        gfx_replace_request_t replace;
         gfx_read_request_t read;
         gfx_handle_request_t value;
     } request;
@@ -518,6 +533,9 @@ int64_t surface_v1_call (
     case GFX_SURFACE_PUBLISH:
     case GFX_SURFACE_UNPUBLISH:
         expected = sizeof(request.publish);
+        break;
+    case GFX_SURFACE_REPLACE:
+        expected = sizeof(request.replace);
         break;
     case GFX_SESSION_BEGIN:
     case GFX_SESSION_GET:
@@ -600,6 +618,15 @@ int64_t surface_v1_call (
     }
     case GFX_SESSION_BEGIN:
         return surface_session_begin(caller);
+    case GFX_SURFACE_REPLACE:
+        return surface_replace(
+            caller,
+            find_surface(caller->surfaces,
+                         request.replace.previous),
+            find_surface(caller->surfaces,
+                         request.replace.replacement),
+            request.replace.session
+        );
     case GFX_SESSION_GET:
         return surface_session_get(caller);
     case GFX_SESSION_END:

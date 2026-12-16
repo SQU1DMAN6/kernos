@@ -31,6 +31,7 @@ struct block_device
     block_transport_t transport;
     uint32_t namespace_id;
     char model[41];
+    int (*present)(void *);
 };
 
 int block_register (const block_device_t *device);

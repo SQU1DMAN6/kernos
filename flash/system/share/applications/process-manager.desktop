@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Process Manager
+Exec=process-manager.elf
+Icon=process
+Categories=System;
+Comment=Inspect processes and system resources

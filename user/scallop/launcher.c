@@ -24,7 +24,7 @@ static int elf_suffix (
     return length > 4 && strcmp(name + length - 4, ".elf");
 }
 
-static int executable (
+int executable (
     const char *path
 )
 {
@@ -68,13 +68,14 @@ static void directory (
             {
                 continue;
             }
-            app_t candidate;
+            app_t candidate = {0};
             strcpy(candidate.name, entry.name);
             if (suffix)
             {
                 candidate.name[strlen(entry.name) - 4] = 0;
             }
-            if (strcmp(candidate.name, "scallop"))
+            if (strcmp(candidate.name, "scallop") ||
+                strcmp(candidate.name, "storage-init"))
             {
                 continue;
             }
@@ -95,6 +96,10 @@ static void directory (
                 candidate.path[start++] = '/';
             }
             strcpy(candidate.path + start, entry.name);
+            if (metadata_claims(candidate.name))
+            {
+                continue;
+            }
             // Extensionless names are candidates only when
             // they are ELF files.
             if (!suffix && !executable(candidate.path))
@@ -119,6 +124,7 @@ int discover (
                                  &request,
                                  sizeof(request));
     d->app_count = 0;
+    metadata_discover(d);
     if (result < 0)
     {
         return result;

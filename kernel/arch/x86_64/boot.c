@@ -93,6 +93,65 @@ int boot_has_option (
     return 0;
 }
 
+int boot_option_value (
+    const boot_info_t *info,
+    const char *key,
+    char *value,
+    size_t capacity
+)
+{
+    const mb_tag_t *tag = boot_find(info, MB_COMMAND_LINE);
+    if (!tag)
+    {
+        return 0;
+    }
+    const char *command = (const char *)(tag + 1);
+    size_t length = tag->size - sizeof(*tag);
+    if (!length || command[length - 1])
+    {
+        return -1;
+    }
+    int found = 0;
+    while (*command)
+    {
+        while (*command == ' ' || *command == '\t')
+        {
+            command++;
+        }
+        const char *start = command;
+        while (*command && *command != ' ' &&
+               *command != '\t')
+        {
+            command++;
+        }
+        const char *part = start, *expected = key;
+        while (part < command && *expected &&
+               *part == *expected)
+        {
+            part++;
+            expected++;
+        }
+        if (*expected || part == command || *part != '=')
+        {
+            continue;
+        }
+        part++;
+        if (found || part == command ||
+            (size_t)(command - part) >= capacity)
+        {
+            return -1;
+        }
+        size_t used = 0;
+        while (part < command)
+        {
+            value[used++] = *part++;
+        }
+        value[used] = 0;
+        found = 1;
+    }
+    return found;
+}
+
 int boot_acpi_nvs_contains (
     const boot_info_t *info, uint64_t address, size_t length
 )
@@ -104,7 +163,8 @@ int boot_acpi_nvs_contains (
     }
     const uint8_t *bytes = (const uint8_t *)tag;
     uint32_t stride = le32(bytes + 8);
-    if (stride < 24 || le32(bytes + 12) || (tag->size - 16) % stride)
+    if (stride < 24 || le32(bytes + 12) ||
+        (tag->size - 16) % stride)
     {
         return 0;
     }

@@ -171,6 +171,53 @@ int64_t surface_publish (
     return handle;
 }
 
+int64_t surface_replace (
+    const surface_caller_t *caller,
+    process_surface_t *previous,
+    process_surface_t *replacement,
+    uint64_t id
+)
+{
+    if (!session.id || session.id != id ||
+        session.pid != caller->parent)
+    {
+        return K_NOENT;
+    }
+    if (!previous || !replacement ||
+        previous == replacement)
+    {
+        return K_INVALID;
+    }
+    surface_view_t *view = 0;
+    for (unsigned i = 0; i < VIEW_SLOTS; i++)
+    {
+        surface_view_t *slot = &session.views[i];
+        if (slot->surface == replacement)
+        {
+            return K_BUSY;
+        }
+        if (slot->surface == previous &&
+            slot->owner_pid == caller->pid)
+        {
+            view = slot;
+        }
+    }
+    if (!view)
+    {
+        return K_NOENT;
+    }
+    int64_t handle = surface_new_handle();
+    if (handle < 0)
+    {
+        return handle;
+    }
+    surface_view_unmap(view);
+    *view = (surface_view_t){.handle = handle,
+                             .owner_pid = caller->pid,
+                             .surface = replacement};
+    return handle;
+}
+
 surface_view_t *surface_view_find (
     process_surfaces_t *owner, uint64_t handle
 )

@@ -62,7 +62,8 @@ enum terminal_key
     TERM_KEY_WORD_LEFT,
     TERM_KEY_WORD_RIGHT,
     TERM_KEY_WORD_BACKSPACE,
-    TERM_KEY_WORD_DELETE
+    TERM_KEY_WORD_DELETE,
+    TERM_KEY_RESIZE
 };
 
 typedef struct
