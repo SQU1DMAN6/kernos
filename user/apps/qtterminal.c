@@ -6,6 +6,7 @@
 #include "../../kernel/include/status.h"
 #include "../../kernel/include/string.h"
 #include "../../kernel/include/user_services.h"
+#include "../../kernel/include/word_edit.h"
 #include "../lib/config.h"
 #include "../lib/graphics.h"
 #include "../lib/preferences.h"
@@ -26,12 +27,14 @@ typedef struct
     uint64_t tty, child, revision;
     char cwd[FS_MAX_PATH], path[PATH_LIMIT];
     char text[SCROLL_LIMIT][LINE_LIMIT];
+    uint8_t continued[SCROLL_LIMIT];
     char history[HISTORY_LIMIT][INPUT_SIZE];
     char line[INPUT_SIZE], paste[INPUT_SIZE];
     unsigned anchor, paste_count;
-    int selecting;
-    unsigned row, written, history_count, history_pos;
-    unsigned length, cursor, lines_back;
+    int selecting, following, alternate_active, interrupted;
+    uint64_t row;
+    unsigned written, history_count, history_pos;
+    unsigned length, cursor, view_top;
 } tab_t;
 
 static tab_t tabs[TAB_LIMIT];
@@ -81,14 +84,28 @@ static int insert (
     return 1;
 }
 
+static void output_row (
+    tab_t *tab, int continuation
+)
+{
+    unsigned slot = ++tab->row % SCROLL_LIMIT;
+    tab->continued[slot] = continuation;
+    tab->text[slot][0] = 0;
+    tab->written = 0;
+}
+
 static void write_text (
     tab_t *tab, const char *bytes, size_t size
 )
 {
     for (size_t i = 0; i < size; i++)
     {
-        char ch = bytes[i];
-        char *line = tab->text[tab->row % SCROLL_LIMIT];
+        unsigned char ch = bytes[i];
+        if (ch == '\n')
+        {
+            output_row(tab, 0);
+            continue;
+        }
         if (ch == '\r')
         {
             tab->written = 0;
@@ -98,23 +115,22 @@ static void write_text (
         {
             if (tab->written)
             {
-                line[--tab->written] = 0;
+                tab->written--;
             }
             continue;
         }
-        if (ch == '\n' || tab->written == LINE_LIMIT - 1)
+        if (tab->written == LINE_LIMIT - 1)
         {
-            line = tab->text[++tab->row % SCROLL_LIMIT];
-            tab->written = 0;
-            line[0] = 0;
-            if (ch == '\n')
-            {
-                continue;
-            }
+            output_row(tab, 1);
         }
-        line[tab->written++] =
-            (unsigned char)ch < 32 ? ' ' : ch;
-        line[tab->written] = 0;
+        // A carriage return or backspace moves the write
+        // cursor so the next byte can overwrite a cell.
+        char *line = tab->text[tab->row % SCROLL_LIMIT];
+        if (!line[tab->written])
+        {
+            line[tab->written + 1] = 0;
+        }
+        line[tab->written++] = ch < 32 ? ' ' : ch;
     }
 }
 
@@ -351,7 +367,9 @@ static void console_clear (
 )
 {
     tab_t *tab = context;
-    tab->row = tab->written = tab->lines_back = 0;
+    tab->row = tab->written = tab->view_top = 0;
+    tab->following = 1;
+    tab->continued[0] = 0;
     tab->text[0][0] = 0;
 }
 
@@ -614,8 +632,187 @@ static void text (
     }
 }
 
+typedef struct
+{
+    unsigned row, column, first, shown;
+} transcript_t;
+
+static void flow (
+    transcript_t *state, const char *text, size_t size
+)
+{
+    while (size)
+    {
+        if (state->column == columns)
+        {
+            state->row++;
+            state->column = 0;
+        }
+        unsigned room = columns - state->column;
+        unsigned count = size < room ? size : room;
+        if (state->row >= state->first &&
+            state->row - state->first < state->shown)
+        {
+            memcpy(visible[state->row - state->first] +
+                       state->column,
+                   text,
+                   count);
+        }
+        state->column += count;
+        text += count;
+        size -= count;
+    }
+}
+
+static unsigned cell_index (
+    const transcript_t *state
+)
+{
+    return state->row * columns + state->column;
+}
+
+static void transcript (
+    const tab_t *tab,
+    transcript_t *state,
+    unsigned *caret,
+    unsigned *input
+)
+{
+    uint64_t first = tab->row >= scrollback
+                         ? tab->row - scrollback + 1
+                         : 0;
+    for (uint64_t row = first; row <= tab->row; row++)
+    {
+        unsigned slot = row % SCROLL_LIMIT;
+        if (row != first && !tab->continued[slot])
+        {
+            state->row++;
+            state->column = 0;
+        }
+        const char *line = tab->text[slot];
+        flow(state, line, strlen(line));
+    }
+    if (!tab->child)
+    {
+        flow(state, tab->cwd, strlen(tab->cwd));
+        flow(state, " => ", 4);
+        *input = cell_index(state);
+        *caret = *input + tab->cursor;
+        flow(state, tab->line, tab->length);
+    }
+}
+
+static unsigned latest_top (
+    const tab_t *tab, unsigned *caret, unsigned *input
+)
+{
+    transcript_t state = {0};
+    transcript(tab, &state, caret, input);
+    // Include the empty editing cell at the end of a full
+    // row so the caret can advance onto the next line.
+    unsigned last = tab->child
+                        ? state.row
+                        : cell_index(&state) / columns;
+    return last + 1 > rows ? last + 1 - rows : 0;
+}
+
+static int scroll (
+    tab_t *tab, int64_t amount
+)
+{
+    unsigned caret, input;
+    unsigned bottom = latest_top(tab, &caret, &input);
+    unsigned current_top =
+        tab->following || tab->view_top > bottom
+            ? bottom
+            : tab->view_top;
+    int64_t top =
+        amount ? (int64_t)current_top - amount : bottom;
+    if (top < 0)
+    {
+        top = 0;
+    }
+    if ((uint64_t)top > bottom)
+    {
+        top = bottom;
+    }
+    tab->view_top = top;
+    tab->following = tab->view_top == bottom;
+    return 1;
+}
+
+static void paint_transcript (
+    tab_t *tab,
+    unsigned width,
+    unsigned height,
+    int caret_visible
+)
+{
+    unsigned caret = 0, input = 0;
+    unsigned top = latest_top(tab, &caret, &input);
+    if (tab->following)
+    {
+        if (!tab->child && caret / columns < top)
+        {
+            top = caret / columns;
+        }
+    }
+    else if (tab->view_top < top)
+    {
+        top = tab->view_top;
+    }
+    else
+    {
+        tab->following = 1;
+    }
+
+    memset(visible, 0, sizeof(visible));
+    transcript_t state = {.first = top, .shown = rows};
+    transcript(tab, &state, &caret, &input);
+    if (!tab->child)
+    {
+        unsigned start, count;
+        selection(tab, &start, &count);
+        for (unsigned i = 0; i < count; i++)
+        {
+            unsigned index = input + start + i;
+            unsigned row = index / columns;
+            if (row >= top && row - top < rows)
+            {
+                gfx_fill(&canvas,
+                         (gfx_rect_t){
+                             (index % columns) * width,
+                             BAR_HEIGHT +
+                                 (row - top) * height,
+                             width,
+                             height},
+                         terminal_colours[theme].accent);
+            }
+        }
+    }
+    for (unsigned row = 0; row < rows; row++)
+    {
+        text(0,
+             BAR_HEIGHT + row * height,
+             visible[row],
+             columns);
+    }
+    if (!tab->child && tab->following && caret_visible &&
+        caret / columns >= top &&
+        caret / columns - top < rows)
+    {
+        unsigned y = BAR_HEIGHT +
+                     (caret / columns - top + 1) * height -
+                     2;
+        gfx_fill(&canvas,
+                 (gfx_rect_t){
+                     caret % columns * width, y, width, 2},
+                 0xFF82DDD1);
+    }
+}
+
 static int paint (
-    void
+    int caret_visible
 )
 {
     tab_t *tab = &tabs[order[current]];
@@ -653,7 +850,8 @@ static int paint (
                                    &snapshot,
                                    sizeof(snapshot));
     unsigned width = font_width(), height = width * 2;
-    if (captured > 0)
+    tab->alternate_active = captured > 0;
+    if (tab->alternate_active)
     {
         for (unsigned r = 0; r < snapshot.rows && r < rows;
              r++)
@@ -684,80 +882,7 @@ static int paint (
     }
     else
     {
-        unsigned top = tab->row > scrollback - 1
-                           ? tab->row - scrollback + 1
-                           : 0;
-        unsigned end = tab->row - tab->lines_back;
-        unsigned display_rows = rows - 1;
-        unsigned line_number = 0;
-        for (; top <= end; top++)
-        {
-            const char *line =
-                tab->text[top % SCROLL_LIMIT];
-            size_t size = strlen(line);
-            do
-            {
-                size_t copy =
-                    size < columns ? size : columns;
-                char *out =
-                    visible[line_number++ % display_rows];
-                memcpy(out, line, copy);
-                out[copy] = 0;
-                line += copy;
-                size -= copy;
-            } while (size);
-        }
-        unsigned first = line_number > display_rows
-                             ? line_number - display_rows
-                             : 0;
-        for (unsigned r = first; r < line_number; r++)
-        {
-            text(0,
-                 BAR_HEIGHT + (r - first) * height,
-                 visible[r % display_rows],
-                 columns);
-        }
-        if (!tab->child)
-        {
-            char prompt[FS_MAX_PATH + INPUT_SIZE + 6];
-            strcpy(prompt, tab->cwd);
-            size_t at = strlen(prompt);
-            strcpy(prompt + at, " => ");
-            strcpy(prompt + at + 4, tab->line);
-            size_t skipped =
-                at + 4 + tab->cursor >= columns
-                    ? at + 5 + tab->cursor - columns
-                    : 0;
-            unsigned y = BAR_HEIGHT + (rows - 1) * height;
-            unsigned start, count;
-            selection(tab, &start, &count);
-            for (unsigned i = 0; i < count; i++)
-            {
-                size_t column = at + 4 + start + i;
-                if (column >= skipped &&
-                    column - skipped < columns)
-                {
-                    gfx_fill(
-                        &canvas,
-                        (gfx_rect_t){(column - skipped) *
-                                         width,
-                                     y,
-                                     width,
-                                     height},
-                        terminal_colours[theme].accent
-                    );
-                }
-            }
-            text(0, y, prompt + skipped, columns);
-            gfx_fill(&canvas,
-                     (gfx_rect_t){
-                         (at + 4 + tab->cursor - skipped) *
-                             width,
-                         y + height - 2,
-                         width,
-                         2},
-                     0xFF82DDD1);
-        }
+        paint_transcript(tab, width, height, caret_visible);
     }
     if (tab->paste_count)
     {
@@ -798,6 +923,7 @@ static int open_tab (
         return 0;
     }
     tab->tty = tty;
+    tab->following = 1;
     strcpy(tab->cwd, "RAM:/");
     file_path_snapshot_t snapshot = {
         .header = FILE_REQUEST(file_path_snapshot_t),
@@ -983,6 +1109,10 @@ static void paste_text (
                 "Clipboard does not fit in the input line\n"
             );
         }
+        else
+        {
+            tab->following = 1;
+        }
     }
     tab->paste_count = 0;
 }
@@ -1089,7 +1219,7 @@ static int key (
     }
     if (control && code == 0x2E && tab->child)
     {
-        proc_terminate(tab->child);
+        tab->interrupted = !proc_terminate(tab->child);
         return 1;
     }
     uint16_t value = key_value(event);
@@ -1097,10 +1227,30 @@ static int key (
     {
         return 0;
     }
+    if (!tab->alternate_active &&
+        (value == TERM_KEY_PAGE_UP ||
+         value == TERM_KEY_PAGE_DOWN))
+    {
+        return scroll(tab,
+                      value == TERM_KEY_PAGE_UP
+                          ? (int)rows
+                          : -(int)rows);
+    }
+    if (!tab->alternate_active && (shift || control) &&
+        (value == TERM_KEY_UP || value == TERM_KEY_DOWN))
+    {
+        int step = shift && control ? (int)rows : 1;
+        return scroll(tab,
+                      value == TERM_KEY_UP ? step : -step);
+    }
     if (tab->child)
     {
         tty_buffer(TTY_SEND_KEYS, tab->tty, &value, 1);
         return 0;
+    }
+    if (value == 27)
+    {
+        return scroll(tab, 0);
     }
     if (value == '\n')
     {
@@ -1159,12 +1309,19 @@ static int key (
         tab->selecting = !!shift;
         if (value == TERM_KEY_LEFT && tab->cursor)
         {
-            tab->cursor--;
+            tab->cursor = control
+                              ? previous_word(tab->line,
+                                              0,
+                                              tab->cursor)
+                              : tab->cursor - 1;
         }
         if (value == TERM_KEY_RIGHT &&
             tab->cursor < tab->length)
         {
-            tab->cursor++;
+            tab->cursor = control ? next_word(tab->line,
+                                              tab->cursor,
+                                              tab->length)
+                                  : tab->cursor + 1;
         }
     }
     else if (value == TERM_KEY_HOME ||
@@ -1187,42 +1344,32 @@ static int key (
              (value == TERM_KEY_DELETE &&
               tab->cursor < tab->length))
     {
-        tab->cursor -= value == '\b';
-        for (unsigned i = tab->cursor; i < tab->length; i++)
+        unsigned end = tab->cursor;
+        if (value == '\b')
         {
-            tab->line[i] = tab->line[i + 1];
-        }
-        tab->length--;
-    }
-    else if (value == TERM_KEY_PAGE_UP ||
-             value == TERM_KEY_PAGE_DOWN)
-    {
-        unsigned available = tab->row < scrollback - 1
-                                 ? tab->row
-                                 : scrollback - 1;
-        unsigned step = rows - 1;
-        if (value == TERM_KEY_PAGE_UP)
-        {
-            tab->lines_back += step;
-            if (tab->lines_back > available)
-            {
-                tab->lines_back = available;
-            }
+            tab->cursor = control
+                              ? previous_word(tab->line,
+                                              0,
+                                              tab->cursor)
+                              : tab->cursor - 1;
         }
         else
         {
-            tab->lines_back = tab->lines_back > step
-                                  ? tab->lines_back - step
-                                  : 0;
+            end = control ? word_delete_end(tab->line,
+                                            end,
+                                            tab->length)
+                          : end + 1;
         }
-        return 1;
+        tab->anchor = end;
+        tab->selecting = 1;
+        insert(tab, 0, 0);
     }
     else if (value >= 32 && value < 127 && !control)
     {
         char ch = value;
         insert(tab, &ch, 1);
     }
-    tab->lines_back = 0;
+    tab->following = 1;
     return 1;
 }
 
@@ -1236,17 +1383,6 @@ static int apply_preferences (
                   scrollback != options.scrollback;
     theme = options.theme;
     scrollback = options.scrollback;
-    for (unsigned i = 0; i < tab_count; i++)
-    {
-        tab_t *tab = &tabs[order[i]];
-        unsigned available = tab->row < scrollback
-                                 ? tab->row
-                                 : scrollback - 1;
-        if (tab->lines_back > available)
-        {
-            tab->lines_back = available;
-        }
-    }
     if (!canvas.handle || preferred_font != options.font)
     {
         if (configure(width, height, options.font))
@@ -1274,7 +1410,7 @@ int main (
     {
         return 1;
     }
-    int dirty = 1;
+    int dirty = 1, last_caret = 0;
     const user_request_header_t pointer_request =
         PROCESS_REQUEST(user_request_header_t);
     kernos_call(USER_PROCESS_V1,
@@ -1331,14 +1467,28 @@ int main (
                     !proc_wait(tab->child, &result))
                 {
                     tab->child = 0;
-                    if (result.faulted || result.status)
+                    tab->alternate_active = 0;
+                    if (tab->text[tab->row % SCROLL_LIMIT]
+                                 [0])
                     {
-                        print(tab,
-                              result.faulted
-                                  ? "\nChild faulted\n"
-                                  : "\nChild exited with "
-                                    "an error\n");
+                        print(tab, "\n");
                     }
+                    if (result.faulted)
+                    {
+                        print(tab, "Child faulted\n");
+                    }
+                    else if (tab->interrupted)
+                    {
+                        print(tab, "Child interrupted\n");
+                    }
+                    else if (result.status)
+                    {
+                        print(
+                            tab,
+                            "Child exited with an error\n"
+                        );
+                    }
+                    tab->interrupted = 0;
                     dirty |= i == current;
                 }
             }
@@ -1369,21 +1519,11 @@ int main (
                 if (event.wheel)
                 {
                     tab_t *tab = &tabs[order[current]];
-                    if (!tab->child)
+                    if (!tab->alternate_active)
                     {
-                        int64_t back =
-                            (int64_t)tab->lines_back +
-                            (int64_t)event.wheel * 3;
-                        unsigned available =
-                            tab->row < scrollback - 1
-                                ? tab->row
-                                : scrollback - 1;
-                        tab->lines_back =
-                            back < 0 ? 0
-                            : (uint64_t)back > available
-                                ? available
-                                : back;
-                        dirty = 1;
+                        dirty |= scroll(
+                            tab, (int64_t)event.wheel * 3
+                        );
                     }
                 }
                 pointer_buttons = event.buttons;
@@ -1412,7 +1552,14 @@ int main (
                 dirty = 1;
             }
         }
-        if (dirty && paint())
+        int caret_visible = (now / 500) % 2 == 0;
+        if (!active->child && active->following &&
+            caret_visible != last_caret)
+        {
+            dirty = 1;
+        }
+        last_caret = caret_visible;
+        if (dirty && paint(caret_visible))
         {
             return 2;
         }

@@ -435,8 +435,12 @@ static int change_mount (
     int unmount, int argc, char *argv[]
 )
 {
+    int alias =
+        !unmount && argc == 3 && strcmp(argv[1], "alias");
     int writable = 0;
-    const char *target = argc == 2 ? argv[1] : 0;
+    const char *target = alias       ? argv[2]
+                         : argc == 2 ? argv[1]
+                                     : 0;
     if (!unmount && argc == 3 &&
         (strcmp(argv[1], "-rw") || strcmp(argv[1], "-ro")))
     {
@@ -451,6 +455,18 @@ static int change_mount (
     int status = partition_number(target, &number);
     if (status < 0)
         return status;
+    if (alias)
+    {
+        status = storage_alias_root(number);
+        if (!status)
+        {
+            exec_mount_path(number);
+            kprint("X:/ now refers to ");
+            kprint_uint(number);
+            kprint(":/\n");
+        }
+        return status;
+    }
     status = unmount ? sys_umount(number)
                      : sys_mount(number, writable);
     if (!status)
@@ -593,6 +609,7 @@ static int run (
             "Disk Operations:\n"
             "    lsdisk\n"
             "    mount [-ro|-rw] <number>\n"
+            "    mount alias <number>\n"
             "    umount <number>\n\n"
             "Directory Navigation:\n"
             "    ls <path>\n"

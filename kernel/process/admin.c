@@ -17,7 +17,7 @@
 #include "surface.h"
 #include <cpuid.h>
 
-#define PASSWORD_MIN 15
+#define PASSWORD_MIN 8
 #define PASSWORD_MAX 96
 #define PASSWORD_ROUNDS 600000U
 #define APPROVAL_MS 30000
@@ -36,7 +36,8 @@ static const uint8_t marker[8] = {
 
 static struct
 {
-    uint64_t requester, id, target, deadline;
+    uint64_t requester, id, target, deadline,
+        root_generation;
     unsigned action;
 } pending;
 
@@ -231,6 +232,7 @@ static int read_secret (
     {
         return K_PATH;
     }
+    uint64_t root_generation = vfs_root_generation();
     graphics_fill(0x101A2C);
     draw_text(24, "Kernos administrator console", 0xA6DFDF);
     if (pending.id && attention)
@@ -259,10 +261,12 @@ static int read_secret (
         }
     }
     draw_text(184, prompt, 0xE9F1EF);
-    draw_text(216,
-              "Password input is hidden. [Enter] to submit. "
-              "[Esc] to cancel.",
-              0xA6DFDF);
+    draw_text(
+        216,
+        "Password input is hidden. [Enter] to submit. "
+        "[Esc] to cancel.",
+        0xA6DFDF
+    );
     graphics_present();
 
     secret = buffer;
@@ -277,9 +281,9 @@ static int read_secret (
             break;
         }
         storage_poll();
-        if (vfs_volume("X:/", &root))
+        if (root_generation != vfs_root_generation())
         {
-            response = K_PATH;
+            response = K_CANCELLED;
             break;
         }
         uint64_t tick = timer_ticks;
@@ -432,17 +436,15 @@ int admin_configure (
     {
         return status < 0 ? status : K_READONLY;
     }
+    uint64_t root_generation = vfs_root_generation();
     verifier_t record = {0};
     status = load_verifier(&record);
     if (rotate)
     {
-        if (status < 0)
+        if (status < 0 || clock_ms() < retry_at)
         {
-            return status;
-        }
-        if (clock_ms() < retry_at)
-        {
-            return K_AGAIN;
+            password_clear(&record, sizeof(record));
+            return status < 0 ? status : K_AGAIN;
         }
         status =
             authenticate(&record, clock_ms() + APPROVAL_MS);
@@ -477,7 +479,7 @@ int admin_configure (
     {
         int size = read_secret(input,
                                "New administrator password "
-                               "(15 to 96 characters).",
+                               "(8 to 96 characters).",
                                clock_ms() + APPROVAL_MS);
         status = size < 0              ? size
                  : size < PASSWORD_MIN ? K_RANGE
@@ -504,7 +506,11 @@ int admin_configure (
                             sizeof(record.salt),
                             PASSWORD_ROUNDS,
                             record.digest);
-            status = save_verifier(&record, rotate);
+            storage_poll();
+            status =
+                root_generation == vfs_root_generation()
+                    ? save_verifier(&record, rotate)
+                    : K_CANCELLED;
         }
     }
     password_clear(input, sizeof(input));
@@ -573,6 +579,7 @@ int64_t admin_submit (
     pending.action = action;
     pending.target = target;
     pending.deadline = clock_ms() + APPROVAL_MS;
+    pending.root_generation = vfs_root_generation();
     audit("Awaiting hardware approval for", pending.id);
     return pending.id;
 }
@@ -608,9 +615,8 @@ void admin_poll (
     {
         return;
     }
-    uint32_t root;
     if (clock_ms() >= pending.deadline ||
-        vfs_volume("X:/", &root) ||
+        pending.root_generation != vfs_root_generation() ||
         process_admin_validate(pending.requester,
                                pending.action,
                                pending.target))
@@ -635,7 +641,8 @@ void admin_poll (
         storage_poll();
         status =
             clock_ms() >= pending.deadline ||
-                    vfs_volume("X:/", &root)
+                    pending.root_generation !=
+                        vfs_root_generation()
                 ? K_CANCELLED
                 : process_admin_validate(pending.requester,
                                          pending.action,

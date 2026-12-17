@@ -48,6 +48,7 @@ int storage_mount (unsigned partition, int writable);
 int storage_unmount (unsigned partition);
 int storage_find_uuid (const char *uuid,
                        unsigned *partition);
+int storage_alias_root (unsigned partition);
 int storage_boot_root (const boot_info_t *boot);
 int storage_mount_uuid (const char *uuid, int writable);
 

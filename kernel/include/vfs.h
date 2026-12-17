@@ -76,6 +76,7 @@ int vfs_mount (uint32_t volume,
                int readonly);
 int vfs_unmount (uint32_t volume);
 int vfs_bind_root (uint32_t volume);
+uint64_t vfs_root_generation (void);
 void vfs_admin_access (int enabled);
 void vfs_disconnect (uint32_t volume);
 int vfs_sync (void);

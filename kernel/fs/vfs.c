@@ -28,7 +28,7 @@ typedef struct
 static mount_t mounts[MOUNT_LIMIT];
 static file_t files[FILE_LIMIT];
 static uint32_t root_volume = VFS_RAM;
-static uint32_t protected_root = VFS_RAM;
+static uint64_t root_generation;
 static int admin_access;
 static uint64_t revision_sequence;
 
@@ -96,6 +96,7 @@ int vfs_unmount (
     if (root_volume == volume)
     {
         root_volume = VFS_RAM;
+        root_generation++;
     }
     return 0;
 }
@@ -112,6 +113,7 @@ void vfs_disconnect (
     if (root_volume == volume)
     {
         root_volume = VFS_RAM;
+        root_generation++;
     }
     mount->offline = 1;
     if (!mount->users)
@@ -129,12 +131,19 @@ int vfs_bind_root (
     {
         return K_PATH;
     }
-    if (root_volume != VFS_RAM && root_volume != volume)
+    if (root_volume != volume)
     {
-        return K_BUSY;
+        root_volume = volume;
+        root_generation++;
     }
-    root_volume = protected_root = volume;
     return 0;
+}
+
+uint64_t vfs_root_generation (
+    void
+)
+{
+    return root_generation;
 }
 
 int vfs_sync (
@@ -342,18 +351,25 @@ static int same_component (
     return 1;
 }
 
-static int admin_path (
-    const mount_t *mount, const char *local, int mutation
+typedef enum
+{
+    ADMIN_UNRELATED,
+    ADMIN_ANCESTOR,
+    ADMIN_PRIVATE
+} admin_path_t;
+
+static admin_path_t admin_path (
+    const mount_t *mount, const char *local
 )
 {
-    if (admin_access || mount->volume != protected_root ||
-        protected_root == VFS_RAM)
+    if (admin_access || mount->volume == VFS_RAM)
     {
-        return 0;
+        return ADMIN_UNRELATED;
     }
 
-    // Compare both the supplied component and its on-disk
-    // name because FAT accepts a separate 8.3 alias.
+    // Every persistent volume can later become the root.
+    // Compare both the supplied name and the on-disk name
+    // because FAT accepts a separate short alias.
     static const char *const names[] = {
         "config", "system", "admin"};
     const char *end = local;
@@ -362,7 +378,7 @@ static int admin_path (
     {
         if (!end[1])
         {
-            return mutation;
+            return ADMIN_ANCESTOR;
         }
         const char *start = ++end;
         while (*end && *end != '/')
@@ -376,7 +392,7 @@ static int admin_path (
             size_t length = end - local;
             if (length >= sizeof(lookup))
             {
-                return 1;
+                return ADMIN_PRIVATE;
             }
             memcpy(lookup, local, length);
             lookup[length] = 0;
@@ -385,22 +401,40 @@ static int admin_path (
                                           &info);
             if (status)
             {
-                return status != K_NOENT &&
-                       status != K_NOTDIR;
+                return status == K_NOENT ||
+                               status == K_NOTDIR
+                           ? ADMIN_UNRELATED
+                           : ADMIN_PRIVATE;
             }
             if (!same_component(info.name,
                                 strlen(info.name),
                                 names[i]))
             {
-                return 0;
+                return ADMIN_UNRELATED;
             }
         }
         if (!*end)
         {
-            return mutation || i == 2;
+            return i == 2 ? ADMIN_PRIVATE : ADMIN_ANCESTOR;
         }
     }
-    return 1;
+    return ADMIN_PRIVATE;
+}
+
+static int protects_admin_tree (
+    const mount_t *mount, const char *local
+)
+{
+    admin_path_t relation = admin_path(mount, local);
+    if (relation == ADMIN_ANCESTOR)
+    {
+        fs_info_t info;
+        int status = mount->ops->stat(
+            mount->context, "/config/system/admin", &info
+        );
+        return status != K_NOENT && status != K_NOTDIR;
+    }
+    return relation == ADMIN_PRIVATE;
 }
 
 int vfs_revision (
@@ -440,7 +474,7 @@ int vfs_stat (
         return K_INVALID;
     if (!mount)
         return K_PATH;
-    if (admin_path(mount, local, 0))
+    if (admin_path(mount, local) == ADMIN_PRIVATE)
     {
         return K_DENIED;
     }
@@ -513,7 +547,7 @@ int vfs_readdir (
         return K_INVALID;
     if (!mount)
         return K_PATH;
-    if (admin_path(mount, local, 0))
+    if (admin_path(mount, local) == ADMIN_PRIVATE)
     {
         return K_DENIED;
     }
@@ -533,7 +567,9 @@ int vfs_create (
     mount_t *mount = resolve_mount(path, &local);
     if (!mount)
         return K_PATH;
-    if (admin_path(mount, local, type == FS_FILE))
+    admin_path_t relation = admin_path(mount, local);
+    if (relation == ADMIN_PRIVATE ||
+        (relation == ADMIN_ANCESTOR && type == FS_FILE))
     {
         return K_DENIED;
     }
@@ -555,7 +591,7 @@ int vfs_check_remove_tree (
     {
         return K_PATH;
     }
-    return admin_path(mount, local, 1) ? K_DENIED : 0;
+    return protects_admin_tree(mount, local) ? K_DENIED : 0;
 }
 
 int vfs_remove (
@@ -566,7 +602,7 @@ int vfs_remove (
     mount_t *mount = resolve_mount(path, &local);
     if (!mount)
         return K_PATH;
-    if (admin_path(mount, local, 1))
+    if (protects_admin_tree(mount, local))
     {
         return K_DENIED;
     }
@@ -591,7 +627,8 @@ int vfs_rename (
         return K_PATH;
     if (a != b)
         return K_CROSS_DEVICE;
-    if (admin_path(a, source, 1) || admin_path(b, dest, 1))
+    if (protects_admin_tree(a, source) ||
+        admin_path(b, dest) != ADMIN_UNRELATED)
     {
         return K_DENIED;
     }
@@ -618,7 +655,9 @@ int vfs_open (
     mount_t *mount = resolve_mount(path, &local);
     if (!mount)
         return K_PATH;
-    if (admin_path(mount, local, flags & VFS_WRITE))
+    admin_path_t relation = admin_path(mount, local);
+    if (relation == ADMIN_PRIVATE ||
+        (relation == ADMIN_ANCESTOR && (flags & VFS_WRITE)))
     {
         return K_DENIED;
     }

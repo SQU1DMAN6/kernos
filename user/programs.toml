@@ -20,7 +20,7 @@
 "apps/tests/graphics_session_probe.elf" = ["user/tests/graphics_session_probe.c", "user/lib/graphics.c", "kernel/lib/string.c"]
 "system/bin/scallop.elf" = ["user/scallop/main.c", "user/scallop/render.c", "user/scallop/launcher.c", "user/scallop/entries.c", "user/lib/config.c", "user/lib/graphics.c", "kernel/fonts/kernos8x16.c", "kernel/fonts/kernos16x32.c", "kernel/lib/string.c", "user/lib/preferences.c"]
 "system/bin/storage-init.elf" = ["user/apps/storage_init.c", "user/lib/config.c", "kernel/lib/string.c", "kernel/lib/status.c"]
-"system/bin/qtterminal.elf" = ["user/apps/qtterminal.c", "user/lib/config.c", "user/lib/graphics.c", "kernel/fonts/kernos8x16.c", "kernel/fonts/kernos16x32.c", "kernel/drivers/keyboard_map.c", "kernel/lib/command.c", "kernel/lib/status.c", "kernel/lib/string.c", "user/lib/preferences.c"]
+"system/bin/qtterminal.elf" = ["user/apps/qtterminal.c", "user/lib/config.c", "user/lib/graphics.c", "kernel/fonts/kernos8x16.c", "kernel/fonts/kernos16x32.c", "kernel/drivers/keyboard_map.c", "kernel/lib/command.c", "kernel/lib/status.c", "kernel/lib/string.c", "user/lib/preferences.c", "kernel/lib/word_edit.c"]
 "system/bin/qpad.elf" = ["user/apps/qpad.c", "user/lib/pieces.c", "user/lib/graphics.c", "kernel/fonts/kernos8x16.c", "kernel/fonts/kernos16x32.c", "kernel/drivers/keyboard_map.c", "kernel/lib/status.c", "kernel/lib/string.c"]
 "system/bin/pocket.elf" = ["user/apps/pocket.c", "user/lib/config.c", "user/lib/graphics.c", "kernel/fonts/kernos8x16.c", "kernel/drivers/keyboard_map.c", "kernel/lib/status.c", "kernel/lib/string.c"]
 "system/bin/process-manager.elf" = ["kernel/lib/status.c", "user/apps/process_manager.c", "user/lib/panel.c", "user/lib/graphics.c", "kernel/fonts/kernos8x16.c", "kernel/lib/string.c"]

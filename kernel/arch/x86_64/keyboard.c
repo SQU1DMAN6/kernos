@@ -564,7 +564,12 @@ void keyboard_process (
             break;
         }
 
-        scan_byte_t event = queue[index % QUEUE_CAPACITY];
+        scan_byte_t *slot = &queue[index % QUEUE_CAPACITY];
+        scan_byte_t event = *slot;
+        if (admin_capturing())
+        {
+            *slot = (scan_byte_t){0};
+        }
         __atomic_store_n(&tail,
                          index + 1,
                          __ATOMIC_RELEASE);
@@ -605,8 +610,13 @@ void keyboard_process (
 
     while (key_head != key_tail)
     {
-        key_event_t key =
-            key_events[key_tail++ % QUEUE_CAPACITY];
+        key_event_t *slot =
+            &key_events[key_tail++ % QUEUE_CAPACITY];
+        key_event_t key = *slot;
+        if (admin_capturing())
+        {
+            *slot = (key_event_t){0};
+        }
         unsigned code =
             key.code | (key.extended ? 0x100U : 0);
         if (admin_attention_key(code,

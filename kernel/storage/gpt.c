@@ -8,7 +8,7 @@
 #include "../include/storage.h"
 #include "../include/string.h"
 
-#define PARTITION_LIMIT 32
+#define PARTITION_LIMIT 128
 #define MAX_TABLE_BYTES (256 * 1024)
 
 typedef struct
@@ -534,6 +534,30 @@ int storage_mount_uuid (
                                               : 0;
     }
     return storage_mount(partition, writable);
+}
+
+int storage_alias_root (
+    unsigned partition
+)
+{
+    if (partition >= partition_count)
+    {
+        return K_PARTITION;
+    }
+
+    int mounted =
+        partitions[partition].mode == STORAGE_UNMOUNTED;
+    int status = mounted ? storage_mount(partition, 0) : 0;
+    if (status < 0)
+    {
+        return status;
+    }
+    status = vfs_bind_root(partition);
+    if (status < 0 && mounted)
+    {
+        storage_unmount(partition);
+    }
+    return status;
 }
 
 int storage_boot_root (
